@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Calibration data & outputs
+bags/
+*.bag
+*.db3
+*.mcap
+*.pcd
+*.ply
+
+# IDE
+.vscode/
+.idea/
+.DS_Store
