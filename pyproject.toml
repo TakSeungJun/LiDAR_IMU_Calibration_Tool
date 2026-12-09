@@ -21,3 +21,4 @@ lidar-imu-calib = "li_calib.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["li_calib*"]
+license = { file = "LICENSE" }
