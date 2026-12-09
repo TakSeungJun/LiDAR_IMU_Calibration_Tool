@@ -7,6 +7,8 @@ name = "lidar-imu-calib"
 version = "0.1.0"
 description = "Fast, ROS 2-native targetless LiDAR-IMU spatiotemporal calibration tool for lab rigs"
 readme = "README.md"
+license = "MIT"
+license-file = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
@@ -21,4 +23,4 @@ lidar-imu-calib = "li_calib.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["li_calib*"]
-license = { file = "LICENSE" }
+
