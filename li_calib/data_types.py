@@ -18,6 +18,8 @@ class ImuStream:
     t0_epoch: float  # epoch offset subtracted from stamps (0.0 if already epoch)
     raw_count: int = 0
     burst_merged_count: int = 0
+    accel_unit_scaled: bool = False
+    accel_scale_factor: float = 1.0
     hz: float = 0.0
     max_gap: float = 0.0
     frame_id: str = ""

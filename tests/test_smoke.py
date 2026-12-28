@@ -12,7 +12,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from li_calib.bag_io import (
+    _normalize_point_times,
     build_typestore,
+    clean_imu_samples,
     detect_bag_format,
     load_bag,
     parse_livox_custom_msg,
@@ -24,6 +26,8 @@ from li_calib.exporter import format_urdf_joint_snippet
 from li_calib.odometry import OdometryResult
 from li_calib.report import generate_html_report, save_html_report
 from li_calib.solver import (
+    _resolve_preint_window_steps,
+    _resolve_rotation_lags,
     compute_diagnostic_traces,
     detect_anomalous_segments,
     solve_rotation_and_time_offset,
@@ -570,6 +574,146 @@ class TestAnomalyRejectionAndHtmlReport(unittest.TestCase):
         args2 = parse_args(["--bag", "demo.mcap", "--no-report", "--report", "out.html"])
         self.assertTrue(args2.no_report)
         self.assertEqual(args2.report, Path("out.html"))
+
+
+class TestMultiSensorEdgeCases(unittest.TestCase):
+    def test_normalize_point_times_all_units(self) -> None:
+        header_s = 1_700_000_123.5
+
+        # 1) Relative seconds (Velodyne)
+        rel_s = np.array([-0.10, -0.05, 0.0], dtype=np.float64)
+        np.testing.assert_allclose(_normalize_point_times(rel_s, header_s), rel_s, atol=1e-9)
+
+        # 2) UNIX epoch nanoseconds (Livox livox_ros_driver2 PointCloud2 float64 ~1.7e18)
+        epoch_ns = header_s * 1e9 + np.array([0.0, 4.5e7, 9.8e7], dtype=np.float64)
+        np.testing.assert_allclose(
+            _normalize_point_times(epoch_ns, header_s), [0.0, 0.045, 0.098], atol=1e-5
+        )
+        # Epoch ns with mismatched header clock falls back to scan-start zeroing
+        np.testing.assert_allclose(
+            _normalize_point_times(epoch_ns, 0.0), [0.0, 0.045, 0.098], atol=1e-5
+        )
+
+        # 3) UNIX epoch microseconds & milliseconds
+        epoch_us = header_s * 1e6 + np.array([0.0, 5.0e4, 9.5e4], dtype=np.float64)
+        np.testing.assert_allclose(
+            _normalize_point_times(epoch_us, header_s), [0.0, 0.050, 0.095], atol=1e-6
+        )
+        epoch_ms = header_s * 1e3 + np.array([0.0, 50.0, 95.0], dtype=np.float64)
+        np.testing.assert_allclose(
+            _normalize_point_times(epoch_ms, header_s), [0.0, 0.050, 0.095], atol=1e-6
+        )
+
+        # 4) UNIX epoch seconds (Hesai / RoboSense)
+        epoch_s = header_s + np.array([0.0, 0.05, 0.099], dtype=np.float64)
+        np.testing.assert_allclose(
+            _normalize_point_times(epoch_s, header_s), [0.0, 0.05, 0.099], atol=1e-6
+        )
+
+        # 5) Relative nanoseconds (Ouster uint32 't'), microseconds, milliseconds
+        np.testing.assert_allclose(
+            _normalize_point_times(np.array([0.0, 5e7, 9.9e7]), header_s),
+            [0.0, 0.05, 0.099],
+            atol=1e-9,
+        )
+        np.testing.assert_allclose(
+            _normalize_point_times(np.array([0.0, 5e4, 9.9e4]), header_s),
+            [0.0, 0.05, 0.099],
+            atol=1e-9,
+        )
+        np.testing.assert_allclose(
+            _normalize_point_times(np.array([0.0, 50.0, 99.0]), header_s),
+            [0.0, 0.05, 0.099],
+            atol=1e-9,
+        )
+
+    def test_g_unit_imu_auto_scaling_and_translation_recovery(self) -> None:
+        R_true = Rotation.from_euler("ZYX", [-90.0, 3.0, -2.0], degrees=True).as_matrix()
+        t_true = np.array([0.04, -0.025, -0.06], dtype=np.float64)
+        to_true = 0.015
+        bg_true = np.array([0.001, -0.002, 0.002], dtype=np.float64)
+        ba_true = np.array([0.12, -0.08, 0.05], dtype=np.float64)
+
+        odom, imu_si = _make_synthetic_dataset(
+            R_true, t_true, to_true, bg_true, ba_true, duration_s=20.0, noise_scale=0.0
+        )
+
+        # Simulate Livox Mid-360 built-in IMU publishing linear_acceleration in g (~1.0)
+        imu_g_cleaned = clean_imu_samples(
+            stamps=imu_si.stamps,
+            gyro=imu_si.gyro,
+            accel=imu_si.accel / 9.81,
+            t0_epoch=0.0,
+            gravity_norm=9.81,
+        )
+        self.assertTrue(imu_g_cleaned.accel_unit_scaled)
+        self.assertAlmostEqual(imu_g_cleaned.accel_scale_factor, 9.81, places=6)
+        self.assertGreater(float(np.median(np.linalg.norm(imu_g_cleaned.accel, axis=1))), 8.0)
+
+        # Normal SI m/s^2 IMU must remain untouched
+        imu_si_cleaned = clean_imu_samples(
+            stamps=imu_si.stamps,
+            gyro=imu_si.gyro,
+            accel=imu_si.accel,
+            t0_epoch=0.0,
+            gravity_norm=9.81,
+        )
+        self.assertFalse(imu_si_cleaned.accel_unit_scaled)
+
+        rot_res = solve_rotation_and_time_offset(odom, imu_g_cleaned, max_time_offset=0.15)
+        trans_res = solve_translation_gravity_bias(
+            odom,
+            imu_g_cleaned,
+            R_LtoI=rot_res["R_LtoI"],
+            time_offset=rot_res["time_offset"],
+            gyro_bias=rot_res["gyro_bias"],
+            valid_scan_mask=odom.converged,
+        )
+        np.testing.assert_allclose(trans_res["t_LinI"], t_true, atol=2e-3)
+        np.testing.assert_allclose(trans_res["accel_bias"], ba_true, atol=1e-2)
+
+    def test_hz_independent_solver_at_20hz_and_5hz(self) -> None:
+        self.assertEqual(_resolve_rotation_lags(np.arange(0.0, 5.0, 0.1), None), (1, 2, 4))
+        self.assertEqual(_resolve_rotation_lags(np.arange(0.0, 5.0, 0.05), None), (1, 2, 4, 8))
+        self.assertEqual(_resolve_rotation_lags(np.arange(0.0, 5.0, 0.2), None), (1, 2))
+
+        self.assertEqual(_resolve_preint_window_steps(np.arange(0.0, 5.0, 0.1), None), (3, 5, 8))
+        self.assertEqual(_resolve_preint_window_steps(np.arange(0.0, 5.0, 0.05), None), (6, 10, 16))
+        self.assertEqual(_resolve_preint_window_steps(np.arange(0.0, 5.0, 0.2), None), (1, 2, 4))
+
+        R_true = Rotation.from_euler("ZYX", [125.0, -4.0, 2.5], degrees=True).as_matrix()
+        t_true = np.array([-0.03, 0.05, -0.08], dtype=np.float64)
+        to_true = -0.018
+        bg_true = np.array([0.002, 0.001, -0.003], dtype=np.float64)
+        ba_true = np.array([-0.09, 0.11, 0.04], dtype=np.float64)
+
+        for hz in (20.0, 5.0):
+            odom, imu = _make_synthetic_dataset(
+                R_true,
+                t_true,
+                to_true,
+                bg_true,
+                ba_true,
+                duration_s=20.0,
+                lidar_hz=hz,
+                noise_scale=0.0,
+            )
+            rot_res = solve_rotation_and_time_offset(odom, imu, max_time_offset=0.15)
+            rot_err_deg = np.degrees(
+                np.linalg.norm(Rotation.from_matrix(R_true.T @ rot_res["R_LtoI"]).as_rotvec())
+            )
+            self.assertLess(rot_err_deg, 0.05)
+            self.assertAlmostEqual(rot_res["time_offset"], to_true, delta=5e-4)
+
+            trans_res = solve_translation_gravity_bias(
+                odom,
+                imu,
+                R_LtoI=rot_res["R_LtoI"],
+                time_offset=rot_res["time_offset"],
+                gyro_bias=rot_res["gyro_bias"],
+                valid_scan_mask=odom.converged,
+            )
+            np.testing.assert_allclose(trans_res["t_LinI"], t_true, atol=3e-3)
 
 
 if __name__ == "__main__":

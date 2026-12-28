@@ -142,6 +142,7 @@ def capture_live_ros2(
     target_axis_travel_deg: float = 180.0,
     min_range: float = 0.6,
     max_range: float = 40.0,
+    gravity_norm: float = 9.81,
     save_bag_dir: Path | None = None,
 ) -> tuple[LidarStream, ImuStream]:
     """Subscribe to live ROS 2 LiDAR (PointCloud2 or Livox CustomMsg) + IMU topics.
@@ -366,6 +367,7 @@ def capture_live_ros2(
         t0_epoch=t0_epoch,
         frame_id=imu_frame,
         topic=resolved_imu,
+        gravity_norm=gravity_norm,
     )
     scans = [LidarScan(stamp=st - t0_epoch, points=xyz, rel_times=rt) for st, xyz, rt in raw_scans]
     scan_stamps = np.array([s.stamp for s in scans], dtype=np.float64)

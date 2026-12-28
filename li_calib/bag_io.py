@@ -246,8 +246,9 @@ def parse_pointcloud2(
         npts = len(buf) // step
 
     # Build structured dtype for vectorized zero-copy extraction
+    endian = ">" if bool(getattr(msg, "is_bigendian", False)) else "<"
     names = ["x", "y", "z"]
-    formats = [_PF_DTYPE[fields[k].datatype][0] for k in names]
+    formats = [endian + _PF_DTYPE[fields[k].datatype][0][1:] for k in names]
     offsets = [int(fields[k].offset) for k in names]
 
     time_name = None
@@ -255,7 +256,7 @@ def parse_pointcloud2(
         if cand in fields and fields[cand].datatype in _PF_DTYPE:
             time_name = cand
             names.append("_t")
-            formats.append(_PF_DTYPE[fields[cand].datatype][0])
+            formats.append(endian + _PF_DTYPE[fields[cand].datatype][0][1:])
             offsets.append(int(fields[cand].offset))
             break
 
@@ -326,7 +327,16 @@ def extract_lidar_stamp(msg, is_livox: bool = False) -> float:
 
 
 def _normalize_point_times(raw_t: np.ndarray, header_stamp: float) -> np.ndarray:
-    """Convert raw per-point time field to seconds relative to header_stamp."""
+    """Convert raw per-point time field to seconds relative to header_stamp.
+
+    Handles:
+      - Relative seconds (e.g., Velodyne [-0.1, 0.0] or [0.0, 0.1])
+      - Absolute UNIX epoch nanoseconds (e.g., Livox PointCloud2 float64 ~1.7e18)
+      - Absolute UNIX epoch microseconds (~1.7e15) and milliseconds (~1.7e12)
+      - Absolute UNIX epoch seconds (e.g., Hesai / RoboSense float64 ~1.7e9)
+      - Relative nanosecond offsets (e.g., Ouster uint32 't' or Livox 'offset_time': 0..1e8)
+      - Relative microsecond offsets (0..1e5) and millisecond offsets (0..100)
+    """
     if len(raw_t) == 0:
         return raw_t
     tmin = float(np.min(raw_t))
@@ -337,17 +347,42 @@ def _normalize_point_times(raw_t: np.ndarray, header_stamp: float) -> np.ndarray
     if abs(tmin) < 1.0 and abs(tmax) < 1.0:
         return raw_t
 
-    # Case 2: Nanoseconds offset (e.g., Ouster uint32 't' or Livox 'offset_time' in ns: 0 .. 1e8)
-    if 1e5 < span < 1e10 and tmin >= 0.0 and tmax < 1e10:
+    # Case 2: Absolute UNIX epoch nanoseconds (e.g., Livox livox_ros_driver2 PointCloud2 ~1.7e18)
+    if tmin > 1e16:
+        if header_stamp > 1e8 and abs(tmin * 1e-9 - header_stamp) < 5.0:
+            return (raw_t - header_stamp * 1e9) * 1e-9
+        return (raw_t - tmin) * 1e-9
+
+    # Case 3: Absolute UNIX epoch microseconds (~1.7e15)
+    if tmin > 1e13:
+        if header_stamp > 1e8 and abs(tmin * 1e-6 - header_stamp) < 5.0:
+            return (raw_t - header_stamp * 1e6) * 1e-6
+        return (raw_t - tmin) * 1e-6
+
+    # Case 4: Absolute UNIX epoch milliseconds (~1.7e12)
+    if tmin > 1e11:
+        if header_stamp > 1e8 and abs(tmin * 1e-3 - header_stamp) < 5.0:
+            return (raw_t - header_stamp * 1e3) * 1e-3
+        return (raw_t - tmin) * 1e-3
+
+    # Case 5: Absolute UNIX epoch seconds (e.g., Hesai / RoboSense double timestamp ~1.7e9)
+    if tmin > 1e8:
+        if abs(tmin - header_stamp) < 5.0:
+            return raw_t - header_stamp
+        if span < 2.0:
+            return raw_t - tmin
+
+    # Case 6: Relative nanoseconds offset (e.g., Ouster uint32 't' or Livox 'offset_time': 0..1e8)
+    if 1e6 < span < 1e10 and tmin >= 0.0 and tmax < 1e10:
         return raw_t * 1e-9
 
-    # Case 3: Milliseconds offset (e.g., 0 .. 100 ms)
-    if 1.0 <= span < 1000.0 and abs(tmin) < 1000.0 and abs(tmax) < 1000.0:
-        return raw_t * 1e-3
+    # Case 7: Relative microseconds offset (e.g., 0..1e5 us)
+    if 1e3 < span <= 1e6 and tmin >= 0.0 and tmax <= 2e6:
+        return raw_t * 1e-6
 
-    # Case 4: Absolute UNIX epoch seconds (e.g., Hesai / RoboSense double timestamp)
-    if tmin > 1e8 and abs(tmin - header_stamp) < 5.0:
-        return raw_t - header_stamp
+    # Case 8: Relative milliseconds offset (e.g., 0..100 ms)
+    if 1.0 <= span <= 1000.0 and abs(tmin) < 1000.0 and abs(tmax) <= 1000.0:
+        return raw_t * 1e-3
 
     return raw_t
 
@@ -360,8 +395,9 @@ def clean_imu_samples(
     frame_id: str = "",
     topic: str = "",
     burst_dt_threshold: float = 5e-4,
+    gravity_norm: float = 9.81,
 ) -> ImuStream:
-    """Sort, merge USB burst duplicate timestamps, and estimate static noise/bias."""
+    """Sort, merge USB burst duplicate timestamps, scale g-unit accel, and estimate static noise."""
     raw_count = len(stamps)
     if raw_count < 20:
         raise ValueError(f"Too few IMU samples ({raw_count}); need at least 20.")
@@ -407,6 +443,15 @@ def clean_imu_samples(
     gyro_c = np.asarray(out_g, dtype=np.float64)
     accel_c = np.asarray(out_a, dtype=np.float64)
 
+    # Auto-detect g-unit IMU acceleration (e.g., Livox Mid-360 built-in IMU publishes |a| ~ 1.0 g)
+    med_accel_norm = float(np.median(np.linalg.norm(accel_c, axis=1)))
+    accel_unit_scaled = False
+    accel_scale_factor = 1.0
+    if 0.5 <= med_accel_norm <= 2.0:
+        accel_c = accel_c * float(gravity_norm)
+        accel_unit_scaled = True
+        accel_scale_factor = float(gravity_norm)
+
     dts = np.diff(stamps_c)
     span = float(stamps_c[-1] - stamps_c[0])
     hz = (len(stamps_c) - 1) / span if span > 0 else 0.0
@@ -422,6 +467,8 @@ def clean_imu_samples(
         t0_epoch=t0_epoch,
         raw_count=raw_count,
         burst_merged_count=burst_merged,
+        accel_unit_scaled=accel_unit_scaled,
+        accel_scale_factor=accel_scale_factor,
         hz=hz,
         max_gap=max_gap,
         frame_id=frame_id,
@@ -493,6 +540,7 @@ def load_bag(
     duration: float = -1.0,
     min_range: float = 0.6,
     max_range: float = 40.0,
+    gravity_norm: float = 9.81,
     verbose: bool = True,
 ) -> tuple[LidarStream, ImuStream]:
     """Load LiDAR (PointCloud2 or Livox CustomMsg) and IMU topics from ROS 2 dir/.mcap/.db3 or ROS 1 .bag."""
@@ -583,6 +631,7 @@ def load_bag(
         t0_epoch=t0_epoch,
         frame_id=imu_frame_id,
         topic=resolved_imu,
+        gravity_norm=gravity_norm,
     )
 
     scans = [

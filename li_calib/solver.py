@@ -15,7 +15,7 @@ Pipeline:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -54,10 +54,44 @@ def _kabsch_so3(src_vecs: np.ndarray, dst_vecs: np.ndarray, weights: np.ndarray 
     return R
 
 
+def _median_scan_dt(stamps: np.ndarray) -> float:
+    """Estimate typical inter-scan period (seconds), clamped to [0.01, 0.5]."""
+    if len(stamps) < 2:
+        return 0.1
+    dts = np.diff(stamps)
+    pos = dts[dts > 1e-4]
+    if len(pos) == 0:
+        return 0.1
+    return float(np.clip(np.median(pos), 0.01, 0.5))
+
+
+def _resolve_rotation_lags(stamps: np.ndarray, lags: tuple[int, ...] | None) -> tuple[int, ...]:
+    """Return scan-index lags targeting (0.10 s, 0.20 s, 0.40 s) plus lag 1 for any LiDAR Hz."""
+    if lags is not None:
+        return lags
+    dt_med = _median_scan_dt(stamps)
+    chosen = {1}
+    for target_s in (0.10, 0.20, 0.40):
+        chosen.add(max(1, int(round(target_s / dt_med))))
+    return tuple(sorted(chosen))
+
+
+def _resolve_preint_window_steps(
+    stamps: np.ndarray,
+    window_steps: tuple[int, ...] | None,
+    window_durations_s: tuple[float, ...] = (0.3, 0.5, 0.8),
+) -> tuple[int, ...]:
+    """Return scan-index half-windows targeting physical durations (s) independent of LiDAR Hz."""
+    if window_steps is not None:
+        return window_steps
+    dt_med = _median_scan_dt(stamps)
+    return tuple(sorted({max(1, int(round(dur / dt_med))) for dur in window_durations_s}))
+
+
 def _extract_rotation_pairs(
     odom: OdometryResult,
     imu: ImuStream,
-    lags: tuple[int, ...] = (1, 2, 4),
+    lags: tuple[int, ...] | None = None,
     valid_scan_mask: np.ndarray | None = None,
     min_rot_rad: float = 0.015,
     max_time_margin: float = 0.30,
@@ -66,6 +100,8 @@ def _extract_rotation_pairs(
     stamps = odom.stamps
     poses = odom.poses
     k_scans = len(stamps)
+    dt_med = _median_scan_dt(stamps)
+    use_lags = _resolve_rotation_lags(stamps, lags)
     t_lo = imu.stamps[0] + max_time_margin
     t_hi = imu.stamps[-1] - max_time_margin
 
@@ -75,7 +111,8 @@ def _extract_rotation_pairs(
         valid_scan_mask = valid_scan_mask & odom.converged
 
     t1_list, t2_list, dR_list, phi_list = [], [], [], []
-    for lag in lags:
+    for lag in use_lags:
+        max_dt = lag * max(dt_med * 2.5, 0.12) + 0.15
         for i in range(k_scans - lag):
             j = i + lag
             if not (valid_scan_mask[i] and valid_scan_mask[j]):
@@ -85,7 +122,7 @@ def _extract_rotation_pairs(
             if stamps[i] < t_lo or stamps[j] > t_hi:
                 continue
             dt = stamps[j] - stamps[i]
-            if dt <= 0.02 or dt > lag * 0.25 + 0.15:
+            if dt <= 0.005 or dt > max_dt:
                 continue
             dR = poses[i, :3, :3].T @ poses[j, :3, :3]
             phi = Rotation.from_matrix(dR).as_rotvec()
@@ -122,7 +159,7 @@ def solve_rotation_and_time_offset(
     t1, t2, dR_L, phi_L = _extract_rotation_pairs(
         odom,
         imu,
-        lags=(1, 2, 4),
+        lags=None,
         valid_scan_mask=valid_scan_mask,
         max_time_margin=max_time_offset + 0.05,
     )
@@ -234,7 +271,8 @@ def solve_rotation_and_time_offset(
         to_std_ms = float("nan")
 
     # Compute lag-1 consecutive scan residuals for reporting & anomaly detection
-    lag1_mask = pair_dts < 0.16
+    dt_med = _median_scan_dt(odom.stamps)
+    lag1_mask = pair_dts < 1.6 * dt_med
     if np.any(lag1_mask):
         lag1_deg = err_deg[lag1_mask]
     else:
@@ -280,6 +318,8 @@ def compute_diagnostic_traces(
 
     t_lo = float(imu.stamps[0]) + abs(time_offset) + 0.02
     t_hi = float(imu.stamps[-1]) - abs(time_offset) - 0.02
+    dt_med = _median_scan_dt(stamps)
+    max_step_dt = max(0.35, 3.0 * dt_med)
 
     idx_list: list[int] = []
     for i in range(k_scans - 1):
@@ -288,7 +328,7 @@ def compute_diagnostic_traces(
         if stamps[i] < t_lo or stamps[i + 1] > t_hi:
             continue
         dt = float(stamps[i + 1] - stamps[i])
-        if 0.02 < dt <= 0.30:
+        if 0.005 < dt <= max_step_dt:
             idx_list.append(i)
 
     gyro_trace: dict = {
@@ -347,7 +387,7 @@ def compute_diagnostic_traces(
         t1, t2, _dR_L_pairs, phi_L_pairs = _extract_rotation_pairs(
             odom,
             imu,
-            lags=(1, 2, 4),
+            lags=None,
             valid_scan_mask=valid_scan_mask,
             max_time_margin=max_time_offset + 0.05,
         )
@@ -403,6 +443,8 @@ def detect_anomalous_segments(
 
     t_lo = imu.stamps[0] + abs(time_offset) + 0.05
     t_hi = imu.stamps[-1] - abs(time_offset) - 0.05
+    dt_med = _median_scan_dt(stamps)
+    max_step_dt = max(0.35, 3.0 * dt_med)
 
     scan_err_deg = np.full(k_scans, np.nan, dtype=np.float64)
     w_lidar_norm = np.zeros(k_scans, dtype=np.float64)
@@ -414,7 +456,7 @@ def detect_anomalous_segments(
         if stamps[i] < t_lo or stamps[i + 1] > t_hi:
             continue
         dt = stamps[i + 1] - stamps[i]
-        if dt <= 0.02 or dt > 0.3:
+        if dt <= 0.005 or dt > max_step_dt:
             continue
         dR_L = poses[i, :3, :3].T @ poses[i + 1, :3, :3]
         dR_I = rot_tab.relative_rotation(stamps[i] + time_offset, stamps[i + 1] + time_offset)
@@ -573,12 +615,15 @@ def solve_translation_gravity_bias(
     prior_t: np.ndarray | None = None,
     prior_t_sigma: float = 0.03,
     fix_t: np.ndarray | None = None,
-    window_steps: tuple[int, ...] = (3, 5, 8),
+    window_steps: tuple[int, ...] | None = None,
+    window_durations_s: tuple[float, ...] = (0.3, 0.5, 0.8),
 ) -> dict:
     """Solve (t_LinI, gravity_W, accel_bias) via velocity-eliminated double-window preintegration."""
     stamps = odom.stamps
     poses = odom.poses
     k_scans = len(stamps)
+    dt_med = _median_scan_dt(stamps)
+    use_window_steps = _resolve_preint_window_steps(stamps, window_steps, window_durations_s)
     rot_tab = ImuRotationTable(imu, gyro_bias)
 
     t_lo = imu.stamps[0] + abs(time_offset) + 0.05
@@ -593,7 +638,7 @@ def solve_translation_gravity_bias(
     A_p_list, A_g_list, A_ba_list, rhs_list, weight_list = [], [], [], [], []
     lever_accel_signals = []
 
-    for step in window_steps:
+    for step in use_window_steps:
         stride = max(1, step // 2)
         for i in range(0, k_scans - 2 * step, stride):
             m = i + step
@@ -686,9 +731,10 @@ def solve_translation_gravity_bias(
     acc_rms = float(np.sqrt(np.mean(r_free ** 2)))
 
     # Data-only formal 1-sigma uncertainty for translation (always computed on unconstrained data J!)
-    # Account for overlapping multi-window correlation (~3x effective correlation factor)
+    # Account for overlapping multi-window correlation (~1 independent interval per 0.5 s)
     n_unique_scans = max(1, int(valid_scan_mask.sum()))
-    overlap_factor = max(1.0, len(rhs_list) / max(n_unique_scans / 5.0, 1.0))
+    n_indep = max(n_unique_scans * dt_med / 0.5, 1.0)
+    overlap_factor = max(1.0, len(rhs_list) / n_indep)
     try:
         J_free = sol_free.jac
         cov_free = np.linalg.pinv(J_free.T @ J_free) * (sigma_acc ** 2) * overlap_factor
@@ -773,6 +819,21 @@ def calibrate_lidar_imu(
 ) -> CalibResult:
     """Full end-to-end lab-robust LiDAR-IMU spatiotemporal calibration."""
     log = print if verbose else (lambda *args, **kwargs: None)
+
+    # Guard for direct Python API callers passing raw g-unit IMU streams without clean_imu_samples()
+    if not imu.accel_unit_scaled and len(imu.accel) > 0:
+        med_acc_norm = float(np.median(np.linalg.norm(imu.accel, axis=1)))
+        if 0.5 <= med_acc_norm <= 2.0:
+            imu = replace(
+                imu,
+                accel=imu.accel * float(gravity_norm),
+                accel_unit_scaled=True,
+                accel_scale_factor=float(gravity_norm),
+            )
+            log(
+                f"[WARN] Detected g-unit IMU acceleration (median |a|={med_acc_norm:.3f} g); "
+                f"scaled by {gravity_norm:.2f} to m/s^2."
+            )
 
     total_dur = float(lidar.scans[-1].stamp - lidar.scans[0].stamp)
     mean_rel_time = float(
@@ -911,6 +972,11 @@ def calibrate_lidar_imu(
     if imu.burst_merged_count > 0:
         warnings.append(
             f"Merged {imu.burst_merged_count} near-duplicate USB burst IMU packets (dt < 0.5 ms)."
+        )
+    if imu.accel_unit_scaled:
+        warnings.append(
+            f"Detected g-unit IMU acceleration (e.g., Livox Mid-360 built-in IMU); "
+            f"automatically scaled by {imu.accel_scale_factor:.2f} to m/s^2."
         )
     if abs(rot2["time_offset"]) > 0.85 * max_time_offset:
         warnings.append(

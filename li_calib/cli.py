@@ -169,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             target_axis_travel_deg=args.target_travel_deg,
             min_range=args.min_range,
             max_range=args.max_range,
+            gravity_norm=args.gravity,
             save_bag_dir=args.save_bag,
         )
     else:
@@ -182,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             duration=args.duration,
             min_range=args.min_range,
             max_range=args.max_range,
+            gravity_norm=args.gravity,
         )
         msg_type_note = f", type={lidar.msg_type}" if lidar.msg_type else ""
         print(
@@ -189,9 +191,14 @@ def main(argv: list[str] | None = None) -> int:
             f"{msg_type_note}, time_field={lidar.time_field_name}, "
             f"offset=[{lidar.time_offset_range[0]:+.4f}, {lidar.time_offset_range[1]:+.4f}]s)"
         )
+        scale_note = (
+            f", accel_scaled=x{imu.accel_scale_factor:.2f} (g->m/s^2)"
+            if imu.accel_unit_scaled
+            else ""
+        )
         print(
             f"       IMU  : {len(imu.stamps)} samples ({imu.hz:.2f} Hz, max_gap={imu.max_gap:.4f}s, "
-            f"burst_merged={imu.burst_merged_count})"
+            f"burst_merged={imu.burst_merged_count}{scale_note})"
         )
         if imu.static_accel_std is not None and imu.static_gyro_std is not None:
             print(

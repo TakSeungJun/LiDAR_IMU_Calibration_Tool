@@ -121,7 +121,7 @@ When to use something else: if you need joint camera-LiDAR-IMU-radar calibration
 Inputs supported out of the box:
 
 - Bag formats: ROS 2 bag directories, standalone `.mcap` files, standalone `.db3` files, and ROS 1 `.bag` files
-- LiDAR messages: `sensor_msgs/msg/PointCloud2` (auto-normalizes per-point `time`, `t`, `offset_time`, `timestamp`, `time_offset` in s/ms/ns/epoch) and Livox `livox_ros_driver2/msg/CustomMsg` or `livox_ros_driver/msg/CustomMsg` (per-point `offset_time` in ns)
+- LiDAR messages: `sensor_msgs/msg/PointCloud2` (auto-normalizes per-point `time`, `t`, `offset_time`, `timestamp`, `time_offset` across relative s/ms/us/ns and epoch s/ms/us/ns, including Livox `PointCloud2` float64 epoch ns) and Livox `livox_ros_driver2/msg/CustomMsg` or `livox_ros_driver/msg/CustomMsg` (per-point `offset_time` in ns)
 - Topic discovery: `--lidar-topic auto` and `--imu-topic auto` (the defaults) auto-select unique matching topics and print a candidate list if multiple sensors exist in the bag
 
 The generated `calib_report.html` has zero external JS/CSS/font dependencies and opens directly in any local browser. It includes:
@@ -137,7 +137,7 @@ The generated `calib_report.html` has zero external JS/CSS/font dependencies and
 1. Pass 1 VGICP odometry and global Hand-Eye init: runs scan-to-map VGICP (`small_gicp`) on raw scans, shifts scan timestamps to the scan midpoint (`header.stamp + mean(rel_times)`), sweeps `time_offset` globally with trimmed IRLS Kabsch SVD, and refines `(R_LtoI, time_offset, gyro_bias)` on `SO(3)` with `soft_l1` loss.
 2. Pass 2 IMU deskewing and KD-tree GICP refinement: deskews every LiDAR point with continuous-time IMU rotation and linear velocity, refines each scan against a dense KD-tree GICP map using IMU-predicted initial rotation, and rejects sliding windows with elevated rotation residual MAD or gyro/LiDAR angular-rate scale mismatch.
 3. Velocity-eliminated double-window preintegration: eliminates linear velocity algebraically across overlapping double-window intervals and solves `(t_LinI, g_W, b_a)` with exact gravity norm constraint, `soft_l1` loss, optional `--prior-t` / `--fix-t`, formal 1-sigma covariance, and per-axis 5 cm lever-arm SNR.
-4. Lab safeguards: merges USB burst near-duplicate IMU packets (`dt < 0.5 ms`), estimates baseline static IMU noise automatically, and warns when translation observability is weak or the time offset approaches the search bound.
+4. Lab safeguards: merges USB burst near-duplicate IMU packets (`dt < 0.5 ms`), auto-scales `g`-unit IMU acceleration (such as Livox Mid-360 built-in IMUs) to `m/s^2`, adapts rotation lags and preintegration windows to any LiDAR scan rate (5-20+ Hz), estimates baseline static IMU noise automatically, and warns when translation observability is weak or the time offset approaches the search bound.
 
 ## Coordinate and time convention
 
