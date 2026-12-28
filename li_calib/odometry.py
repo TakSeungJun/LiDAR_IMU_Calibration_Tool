@@ -1,4 +1,4 @@
-"""Fast scan-to-map LiDAR odometry (small_gicp VGICP + SciPy fallback) and IMU deskewing."""
+"""Fast scan-to-map LiDAR odometry (small_gicp VGICP / KD-tree GICP) and IMU deskewing."""
 
 from __future__ import annotations
 

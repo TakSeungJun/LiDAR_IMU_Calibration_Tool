@@ -1,0 +1,6 @@
+include LICENSE README.md CITATION.cff pyproject.toml
+recursive-include li_calib *.py
+recursive-include tests *.py
+prune docs
+prune bags
+global-exclude __pycache__ *.py[cod] calib_report.html lidar_imu_extrinsic.yaml

@@ -11,6 +11,7 @@ import numpy as np
 from .bag_io import load_bag
 from .exporter import format_summary, save_extrinsic_yaml, save_fastlivo_yaml
 from .live_capture import capture_live_ros2
+from .report import save_html_report
 from .solver import calibrate_lidar_imu
 
 
@@ -25,7 +26,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     src.add_argument(
         "--bag",
         type=Path,
-        help="Path to a ROS 2 bag directory (sqlite3/mcap) or a ROS 1 .bag file.",
+        help="Path to a ROS 2 bag directory, single .mcap/.db3 file, or ROS 1 .bag file.",
     )
     src.add_argument(
         "--live",
@@ -33,8 +34,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Capture live ROS 2 topics with guided 3-axis excitation HUD, then calibrate.",
     )
 
-    parser.add_argument("--lidar-topic", default="/velodyne_points", help="LiDAR PointCloud2 topic")
-    parser.add_argument("--imu-topic", default="/imu", help="IMU sensor_msgs/Imu topic")
+    parser.add_argument(
+        "--lidar-topic",
+        default="auto",
+        help="LiDAR topic (PointCloud2 or Livox CustomMsg), or 'auto' to auto-detect",
+    )
+    parser.add_argument(
+        "--imu-topic",
+        default="auto",
+        help="IMU topic (sensor_msgs/Imu), or 'auto' to auto-detect",
+    )
     parser.add_argument("--begin-time", type=float, default=0.0, help="Bag start offset in seconds")
     parser.add_argument(
         "--duration",
@@ -120,6 +129,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Output YAML path for standalone calibration result",
     )
     parser.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="Output path for self-contained HTML diagnostic report (default: <output_dir>/calib_report.html)",
+    )
+    parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Disable automatic HTML diagnostic report generation",
+    )
+    parser.add_argument(
         "--fastlivo-template",
         type=Path,
         default=None,
@@ -139,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     t_wall0 = time.perf_counter()
 
     if args.live:
+        source_label = "live ROS 2"
         lidar, imu = capture_live_ros2(
             lidar_topic=args.lidar_topic,
             imu_topic=args.imu_topic,
@@ -151,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
             save_bag_dir=args.save_bag,
         )
     else:
+        source_label = str(args.bag)
         print(f"[LOAD] Reading bag: {args.bag}")
         lidar, imu = load_bag(
             args.bag,
@@ -161,9 +183,11 @@ def main(argv: list[str] | None = None) -> int:
             min_range=args.min_range,
             max_range=args.max_range,
         )
+        msg_type_note = f", type={lidar.msg_type}" if lidar.msg_type else ""
         print(
-            f"       LiDAR: {len(lidar.scans)} scans ({lidar.hz:.2f} Hz, max_gap={lidar.max_gap:.3f}s, "
-            f"time_field={lidar.time_field_name}, offset=[{lidar.time_offset_range[0]:+.4f}, {lidar.time_offset_range[1]:+.4f}]s)"
+            f"       LiDAR: {len(lidar.scans)} scans ({lidar.hz:.2f} Hz, max_gap={lidar.max_gap:.3f}s"
+            f"{msg_type_note}, time_field={lidar.time_field_name}, "
+            f"offset=[{lidar.time_offset_range[0]:+.4f}, {lidar.time_offset_range[1]:+.4f}]s)"
         )
         print(
             f"       IMU  : {len(imu.stamps)} samples ({imu.hz:.2f} Hz, max_gap={imu.max_gap:.4f}s, "
@@ -176,14 +200,17 @@ def main(argv: list[str] | None = None) -> int:
                 f"|accel|={imu.static_accel_norm:.3f} m/s^2"
             )
 
+    resolved_lidar_topic = lidar.topic or args.lidar_topic
+    resolved_imu_topic = imu.topic or args.imu_topic
+
     prior_t = np.asarray(args.prior_t, dtype=np.float64) if args.prior_t is not None else None
     fix_t = np.asarray(args.fix_t, dtype=np.float64) if args.fix_t is not None else None
 
     result = calibrate_lidar_imu(
         lidar=lidar,
         imu=imu,
-        lidar_topic=args.lidar_topic,
-        imu_topic=args.imu_topic,
+        lidar_topic=resolved_lidar_topic,
+        imu_topic=resolved_imu_topic,
         voxel_resolution=args.voxel_resolution,
         downsampling_resolution=args.downsample,
         max_time_offset=args.max_time_offset,
@@ -201,6 +228,11 @@ def main(argv: list[str] | None = None) -> int:
 
     save_extrinsic_yaml(result, args.output)
     print(f"[SAVED] Extrinsic YAML: {args.output}")
+
+    if not args.no_report:
+        report_path = args.report if args.report is not None else args.output.parent / "calib_report.html"
+        save_html_report(result, report_path, source_label=source_label)
+        print(f"[SAVED] HTML diagnostic report: {report_path}")
 
     if args.fastlivo_template is not None and args.fastlivo_out is not None:
         save_fastlivo_yaml(result, args.fastlivo_template, args.fastlivo_out)

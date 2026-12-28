@@ -1,15 +1,40 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "lidar-imu-calib"
 version = "0.1.0"
-description = "Fast, ROS 2-native targetless LiDAR-IMU spatiotemporal calibration tool for lab rigs"
+description = "Fast, ROS 2-native targetless LiDAR-IMU spatiotemporal calibration tool with HTML diagnostics"
 readme = "README.md"
 license = "MIT"
-license-file = { file = "LICENSE" }
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
+authors = [
+    { name = "TakSeungJun" },
+]
+keywords = [
+    "ros2",
+    "lidar",
+    "imu",
+    "calibration",
+    "slam",
+    "fast-lio2",
+    "fast-livo2",
+    "livox",
+    "mcap",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
+]
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
@@ -18,9 +43,13 @@ dependencies = [
     "small-gicp>=0.3",
 ]
 
+[project.urls]
+Homepage = "https://github.com/TakSeungJun/LiDAR_IMU_Calibration_Tool"
+Repository = "https://github.com/TakSeungJun/LiDAR_IMU_Calibration_Tool"
+Issues = "https://github.com/TakSeungJun/LiDAR_IMU_Calibration_Tool/issues"
+
 [project.scripts]
 lidar-imu-calib = "li_calib.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["li_calib*"]
-

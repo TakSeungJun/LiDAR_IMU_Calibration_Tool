@@ -1,10 +1,9 @@
-"""Native ROS 2 (sqlite3/mcap) and ROS 1 (.bag) reader + PointCloud2 parser."""
+"""Native ROS 2 (directory / .mcap / .db3) and ROS 1 (.bag) reader + PointCloud2 / Livox CustomMsg parsers."""
 
 from __future__ import annotations
 
-import struct
 from pathlib import Path
-from typing import Iterable
+from typing import Callable
 
 import numpy as np
 
@@ -23,6 +22,207 @@ _PF_DTYPE = {
 }
 
 _TIME_FIELD_CANDIDATES = ("time", "t", "offset_time", "timestamp", "time_offset")
+
+LIDAR_POINTCLOUD2_TYPES: tuple[str, ...] = (
+    "sensor_msgs/msg/PointCloud2",
+    "sensor_msgs/PointCloud2",
+)
+LIVOX_CUSTOM_MSG_TYPES: tuple[str, ...] = (
+    "livox_ros_driver2/msg/CustomMsg",
+    "livox_ros_driver/msg/CustomMsg",
+    "livox_ros_driver2/CustomMsg",
+    "livox_ros_driver/CustomMsg",
+)
+LIDAR_MSG_TYPES: tuple[str, ...] = LIDAR_POINTCLOUD2_TYPES + LIVOX_CUSTOM_MSG_TYPES
+IMU_MSG_TYPES: tuple[str, ...] = (
+    "sensor_msgs/msg/Imu",
+    "sensor_msgs/Imu",
+)
+
+_LIVOX_CUSTOM_POINT_MSG = """\
+uint32 offset_time
+float32 x
+float32 y
+float32 z
+uint8 reflectivity
+uint8 tag
+uint8 line
+"""
+
+_LIVOX_CUSTOM_MSG = """\
+std_msgs/Header header
+uint64 timebase
+uint32 point_num
+uint8 lidar_id
+uint8[3] rsvd
+CustomPoint[] points
+"""
+
+
+def is_livox_msgtype(msgtype: str) -> bool:
+    """Return True if msgtype corresponds to Livox CustomMsg (driver v1 or v2)."""
+    return msgtype in LIVOX_CUSTOM_MSG_TYPES
+
+
+def detect_bag_format(bag_path: Path | str) -> str:
+    """Detect bag storage format from a filesystem path.
+
+    Returns one of: ``'ros2_dir'``, ``'ros2_mcap'``, ``'ros2_db3'``, ``'ros1_bag'``.
+    """
+    path = Path(bag_path).expanduser().resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"Bag path not found: {path}")
+
+    if path.is_dir():
+        return "ros2_dir"
+
+    if path.is_file():
+        suffix = path.suffix.lower()
+        if suffix == ".mcap":
+            return "ros2_mcap"
+        if suffix == ".db3":
+            return "ros2_db3"
+        if suffix == ".bag":
+            return "ros1_bag"
+        raise ValueError(
+            f"Unsupported bag file extension '{path.suffix}' for {path}. "
+            "Expected a ROS 2 bag directory, a .mcap/.db3 file, or a ROS 1 .bag file."
+        )
+
+    raise ValueError(f"Unsupported bag path (neither file nor directory): {path}")
+
+
+def register_livox_types(typestore, fallback_typestore=None) -> None:
+    """Register Livox CustomPoint / CustomMsg definitions (v1 and v2) on a rosbags typestore."""
+    from rosbags.typesys import get_types_from_msg
+
+    # If the target typestore came from partial embedded bag definitions, make sure
+    # Header / Time exist before registering CustomMsg which references std_msgs/Header.
+    if fallback_typestore is not None:
+        base_needed = {}
+        for dep in ("builtin_interfaces/msg/Time", "std_msgs/msg/Header"):
+            if dep not in typestore.fielddefs and dep in fallback_typestore.fielddefs:
+                base_needed[dep] = fallback_typestore.fielddefs[dep]
+        if base_needed:
+            typestore.register(base_needed)
+
+    to_register = {}
+    for pkg in ("livox_ros_driver2", "livox_ros_driver"):
+        pt_type = f"{pkg}/msg/CustomPoint"
+        msg_type = f"{pkg}/msg/CustomMsg"
+        if pt_type not in typestore.fielddefs:
+            to_register.update(get_types_from_msg(_LIVOX_CUSTOM_POINT_MSG, pt_type))
+        if msg_type not in typestore.fielddefs:
+            to_register.update(get_types_from_msg(_LIVOX_CUSTOM_MSG, msg_type))
+
+    if to_register:
+        typestore.register(to_register)
+
+
+def build_typestore(bag_format: str):
+    """Build the default rosbags typestore for the detected bag format with Livox types registered."""
+    from rosbags.typesys import Stores, get_typestore
+
+    store = Stores.ROS1_NOETIC if bag_format == "ros1_bag" else Stores.ROS2_HUMBLE
+    typestore = get_typestore(store)
+    register_livox_types(typestore)
+    return typestore
+
+
+def _format_topic_list(
+    topics: list[tuple[str, str]],
+    msg_counts: dict[str, int] | None = None,
+) -> str:
+    lines = []
+    for topic, msgtype in topics:
+        if msg_counts is not None and topic in msg_counts:
+            lines.append(f"  - {topic} ({msgtype}, {msg_counts[topic]} msgs)")
+        else:
+            lines.append(f"  - {topic} ({msgtype})")
+    return "\n".join(lines)
+
+
+def _resolve_single_topic(
+    role: str,
+    requested: str,
+    available: dict[str, str],
+    supported_types: tuple[str, ...],
+    flag_name: str,
+    msg_counts: dict[str, int] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> str:
+    candidates = sorted((t, mt) for t, mt in available.items() if mt in supported_types)
+    req = (requested or "auto").strip()
+    is_auto = req.lower() == "auto"
+
+    if not is_auto:
+        if req in available:
+            return req
+        msg_lines = [f"{role} topic '{req}' not found."]
+        if candidates:
+            msg_lines.append(f"Matching {role} candidates (pass {flag_name} <topic> or '{flag_name} auto'):")
+            msg_lines.append(_format_topic_list(candidates, msg_counts))
+        else:
+            msg_lines.append("Available topics:")
+            msg_lines.append(_format_topic_list(sorted(available.items()), msg_counts))
+        raise ValueError("\n".join(msg_lines))
+
+    # Prefer non-empty candidates when counts are known and at least one topic has messages
+    effective = candidates
+    if msg_counts is not None and len(candidates) > 1:
+        non_empty = [(t, mt) for t, mt in candidates if msg_counts.get(t, 0) > 0]
+        if non_empty:
+            effective = non_empty
+
+    if len(effective) == 1:
+        chosen_topic, chosen_type = effective[0]
+        if log_fn is not None:
+            count_note = ""
+            if msg_counts is not None and chosen_topic in msg_counts:
+                count_note = f", {msg_counts[chosen_topic]} msgs"
+            log_fn(f"[AUTO] Selected {role} topic: {chosen_topic} ({chosen_type}{count_note})")
+        return chosen_topic
+
+    if len(effective) == 0:
+        avail_str = _format_topic_list(sorted(available.items()), msg_counts) if available else "  (none)"
+        raise ValueError(
+            f"No {role} topic found matching {list(supported_types)}.\nAvailable topics:\n{avail_str}"
+        )
+
+    raise ValueError(
+        f"Multiple {role} topics found; specify one with {flag_name} <topic>:\n"
+        f"{_format_topic_list(effective, msg_counts)}"
+    )
+
+
+def resolve_topics(
+    available: dict[str, str],
+    lidar_topic: str = "auto",
+    imu_topic: str = "auto",
+    *,
+    msg_counts: dict[str, int] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    """Resolve LiDAR and IMU topics, supporting 'auto' selection and clean ambiguity errors."""
+    resolved_lidar = _resolve_single_topic(
+        role="LiDAR",
+        requested=lidar_topic,
+        available=available,
+        supported_types=LIDAR_MSG_TYPES,
+        flag_name="--lidar-topic",
+        msg_counts=msg_counts,
+        log_fn=log_fn,
+    )
+    resolved_imu = _resolve_single_topic(
+        role="IMU",
+        requested=imu_topic,
+        available=available,
+        supported_types=IMU_MSG_TYPES,
+        flag_name="--imu-topic",
+        msg_counts=msg_counts,
+        log_fn=log_fn,
+    )
+    return resolved_lidar, resolved_imu
 
 
 def parse_pointcloud2(
@@ -79,6 +279,52 @@ def parse_pointcloud2(
     return xyz, rel_t, time_name
 
 
+def parse_livox_custom_msg(
+    msg,
+    min_range: float = 0.5,
+    max_range: float = 40.0,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Extract valid (N, 3) XYZ points and (N,) per-point relative times (s) from Livox CustomMsg.
+
+    Supports both ``livox_ros_driver2/msg/CustomMsg`` and ``livox_ros_driver/msg/CustomMsg``.
+    Per-point ``offset_time`` is uint32 nanoseconds relative to ``timebase``.
+    """
+    pts_list = getattr(msg, "points", None)
+    if not pts_list:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0,), dtype=np.float64), "offset_time"
+
+    data = np.array(
+        [(p.x, p.y, p.z, p.offset_time) for p in pts_list],
+        dtype=np.float64,
+    )
+    xyz = data[:, :3]
+    finite = np.all(np.isfinite(xyz), axis=1)
+    r2 = np.sum(xyz * xyz, axis=1)
+    valid = finite & (r2 >= min_range * min_range) & (r2 <= max_range * max_range)
+    xyz = xyz[valid]
+
+    # Align timebase (ns) against header.stamp when both share the same epoch clock.
+    header_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+    timebase_ns = int(getattr(msg, "timebase", 0))
+    if header_ns > 0 and timebase_ns > 0 and abs(timebase_ns - header_ns) < 500_000_000:
+        base_shift_s = (timebase_ns - header_ns) * 1e-9
+    else:
+        base_shift_s = 0.0
+
+    rel_t = base_shift_s + data[valid, 3] * 1e-9
+    return xyz, rel_t, "offset_time"
+
+
+def extract_lidar_stamp(msg, is_livox: bool = False) -> float:
+    """Return scan header timestamp in seconds (falling back to timebase for Livox if header is 0)."""
+    stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+    if is_livox and stamp <= 0.0:
+        timebase_ns = int(getattr(msg, "timebase", 0))
+        if timebase_ns > 0:
+            stamp = timebase_ns * 1e-9
+    return stamp
+
+
 def _normalize_point_times(raw_t: np.ndarray, header_stamp: float) -> np.ndarray:
     """Convert raw per-point time field to seconds relative to header_stamp."""
     if len(raw_t) == 0:
@@ -112,6 +358,7 @@ def clean_imu_samples(
     accel: np.ndarray,
     t0_epoch: float,
     frame_id: str = "",
+    topic: str = "",
     burst_dt_threshold: float = 5e-4,
 ) -> ImuStream:
     """Sort, merge USB burst duplicate timestamps, and estimate static noise/bias."""
@@ -178,6 +425,7 @@ def clean_imu_samples(
         hz=hz,
         max_gap=max_gap,
         frame_id=frame_id,
+        topic=topic,
         static_accel_std=static_stats["accel_std"],
         static_gyro_std=static_stats["gyro_std"],
         static_gyro_bias=static_stats["gyro_bias"],
@@ -239,22 +487,20 @@ def estimate_static_imu_stats(
 
 def load_bag(
     bag_path: Path | str,
-    lidar_topic: str = "/velodyne_points",
-    imu_topic: str = "/imu",
+    lidar_topic: str = "auto",
+    imu_topic: str = "auto",
     begin_time: float = 0.0,
     duration: float = -1.0,
     min_range: float = 0.6,
     max_range: float = 40.0,
+    verbose: bool = True,
 ) -> tuple[LidarStream, ImuStream]:
-    """Load LiDAR PointCloud2 and IMU topics natively from a ROS 2 directory or ROS 1 .bag."""
+    """Load LiDAR (PointCloud2 or Livox CustomMsg) and IMU topics from ROS 2 dir/.mcap/.db3 or ROS 1 .bag."""
     from rosbags.highlevel import AnyReader
-    from rosbags.typesys import Stores, get_typestore
 
     path = Path(bag_path).expanduser().resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"Bag path not found: {path}")
-
-    typestore = get_typestore(Stores.ROS2_HUMBLE if path.is_dir() else Stores.ROS1_NOETIC)
+    bag_format = detect_bag_format(path)
+    typestore = build_typestore(bag_format)
 
     imu_stamps: list[float] = []
     imu_gyro: list[list[float]] = []
@@ -266,21 +512,38 @@ def load_bag(
     time_field_name: str | None = None
 
     with AnyReader([path], default_typestore=typestore) as reader:
-        available = {c.topic: c.msgtype for c in reader.connections}
-        if lidar_topic not in available:
-            raise ValueError(f"LiDAR topic '{lidar_topic}' not in bag. Available: {sorted(available)}")
-        if imu_topic not in available:
-            raise ValueError(f"IMU topic '{imu_topic}' not in bag. Available: {sorted(available)}")
+        available: dict[str, str] = {}
+        msg_counts: dict[str, int] = {}
+        for c in reader.connections:
+            available[c.topic] = c.msgtype
+            cnt = getattr(c, "msgcount", None)
+            if cnt is not None:
+                msg_counts[c.topic] = msg_counts.get(c.topic, 0) + int(cnt)
+
+        resolved_lidar, resolved_imu = resolve_topics(
+            available=available,
+            lidar_topic=lidar_topic,
+            imu_topic=imu_topic,
+            msg_counts=msg_counts if msg_counts else None,
+            log_fn=print if verbose else None,
+        )
+        lidar_msgtype = available[resolved_lidar]
+        lidar_is_livox = is_livox_msgtype(lidar_msgtype)
+
+        # Ensure Livox CustomMsg definitions are present even if the bag embedded
+        # definitions for standard topics only.
+        if lidar_is_livox:
+            register_livox_types(reader.typestore, fallback_typestore=typestore)
 
         bag_start_ns = reader.start_time
         start_ns = bag_start_ns + int(max(0.0, begin_time) * 1e9)
         stop_ns = start_ns + int(duration * 1e9) if duration > 0 else None
 
-        conns = [c for c in reader.connections if c.topic in (lidar_topic, imu_topic)]
-        for conn, ts_ns, rawdata in reader.messages(connections=conns, start=start_ns, stop=stop_ns):
+        conns = [c for c in reader.connections if c.topic in (resolved_lidar, resolved_imu)]
+        for conn, _ts_ns, rawdata in reader.messages(connections=conns, start=start_ns, stop=stop_ns):
             msg = reader.deserialize(rawdata, conn.msgtype)
-            stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-            if conn.topic == imu_topic:
+            if conn.topic == resolved_imu:
+                stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
                 if not imu_frame_id:
                     imu_frame_id = str(msg.header.frame_id)
                 imu_stamps.append(stamp)
@@ -288,19 +551,27 @@ def load_bag(
                 a = msg.linear_acceleration
                 imu_gyro.append([float(g.x), float(g.y), float(g.z)])
                 imu_accel.append([float(a.x), float(a.y), float(a.z)])
-            elif conn.topic == lidar_topic:
+            elif conn.topic == resolved_lidar:
+                stamp = extract_lidar_stamp(msg, is_livox=lidar_is_livox)
                 if not lidar_frame_id:
                     lidar_frame_id = str(msg.header.frame_id)
-                xyz, rel_t, tf_name = parse_pointcloud2(msg, min_range=min_range, max_range=max_range)
+                if lidar_is_livox:
+                    xyz, rel_t, tf_name = parse_livox_custom_msg(
+                        msg, min_range=min_range, max_range=max_range
+                    )
+                else:
+                    xyz, rel_t, tf_name = parse_pointcloud2(
+                        msg, min_range=min_range, max_range=max_range
+                    )
                 if time_field_name is None and tf_name is not None:
                     time_field_name = tf_name
                 if len(xyz) >= 100:
                     raw_scans.append((stamp, xyz, rel_t))
 
     if not imu_stamps:
-        raise ValueError(f"No messages decoded on IMU topic '{imu_topic}'.")
+        raise ValueError(f"No messages decoded on IMU topic '{resolved_imu}'.")
     if len(raw_scans) < 10:
-        raise ValueError(f"Too few LiDAR scans ({len(raw_scans)}) on topic '{lidar_topic}'.")
+        raise ValueError(f"Too few LiDAR scans ({len(raw_scans)}) on topic '{resolved_lidar}'.")
 
     raw_scans.sort(key=lambda item: item[0])
     t0_epoch = min(min(imu_stamps), raw_scans[0][0])
@@ -311,6 +582,7 @@ def load_bag(
         accel=np.asarray(imu_accel, dtype=np.float64),
         t0_epoch=t0_epoch,
         frame_id=imu_frame_id,
+        topic=resolved_imu,
     )
 
     scans = [
@@ -332,6 +604,8 @@ def load_bag(
         hz=lidar_hz,
         max_gap=lidar_max_gap,
         frame_id=lidar_frame_id,
+        topic=resolved_lidar,
+        msg_type=lidar_msgtype,
         time_field_name=time_field_name,
         time_offset_range=(tmin, tmax),
     )

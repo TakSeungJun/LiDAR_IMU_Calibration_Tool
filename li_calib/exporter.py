@@ -1,11 +1,21 @@
-"""YAML exporters and formatted summary printer for calibration results."""
+"""YAML / config snippet exporters and formatted summary printer for calibration results."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+from scipy.spatial.transform import Rotation
+
 from .data_types import CalibResult
+
+
+def _resolve_frame_ids(res: CalibResult) -> tuple[str, str]:
+    """Return clean (imu_frame_id, lidar_frame_id) without leading slashes."""
+    extra = res.report.extra if isinstance(res.report.extra, dict) else {}
+    imu_frame = str(extra.get("imu_frame_id") or "").strip().lstrip("/") or "imu_link"
+    lidar_frame = str(extra.get("lidar_frame_id") or "").strip().lstrip("/") or "lidar_link"
+    return imu_frame, lidar_frame
 
 
 def format_summary(res: CalibResult) -> str:
@@ -60,16 +70,16 @@ def format_summary(res: CalibResult) -> str:
     return "\n".join(lines)
 
 
-def save_extrinsic_yaml(res: CalibResult, out_path: Path) -> None:
-    """Write standalone lidar_imu_extrinsic.yaml matching repo format."""
+def format_extrinsic_yaml(res: CalibResult) -> str:
+    """Render standalone lidar_imu_extrinsic.yaml content."""
     R = res.R_LtoI
     t = res.t_LinI
     q = res.quat_xyzw
     eul = res.euler_zyx_deg
     r = res.report
 
-    content = (
-        "# LiDAR -> IMU extrinsic & temporal calibration (lab_li_calib, ROS2-native)\n"
+    return (
+        "# LiDAR -> IMU extrinsic & temporal calibration (lidar-imu-calib, ROS 2-native)\n"
         f"# Data used: {r.num_scans_used}/{r.num_scans_total} scans ({r.used_duration_s:.1f}s), "
         f"map point-to-plane median={r.map_point_to_plane_median_cm:.2f} cm, RMS={r.map_point_to_plane_rms_cm:.2f} cm\n"
         "# Convention: p_imu = rotation_matrix * p_lidar + translation\n"
@@ -122,8 +132,85 @@ def save_extrinsic_yaml(res: CalibResult, out_path: Path) -> None:
         f"  map_point_to_plane_rms_cm: {r.map_point_to_plane_rms_cm:.3f}\n"
         f"  rejected_anomaly_segments: {len(r.anomalies)}\n"
     )
+
+
+def format_fastlio2_snippet(res: CalibResult) -> str:
+    """Render ready-to-paste FAST-LIO2 YAML snippet."""
+    R = res.R_LtoI
+    t = res.t_LinI
+    return (
+        "# FAST-LIO2 configuration snippet\n"
+        "# Convention: p_imu = extrinsic_R * p_lidar + extrinsic_T\n"
+        "#             t_imu = t_lidar + time_offset_lidar_to_imu\n"
+        "common:\n"
+        f'  lid_topic: "{res.lidar_topic}"\n'
+        f'  imu_topic: "{res.imu_topic}"\n'
+        "  time_sync_en: false\n"
+        f"  time_offset_lidar_to_imu: {res.time_offset:.8f}\n"
+        "\n"
+        "mapping:\n"
+        "  extrinsic_est_en: false\n"
+        f"  extrinsic_T: [{t[0]:.8f}, {t[1]:.8f}, {t[2]:.8f}]\n"
+        f"  extrinsic_R: [{R[0,0]:11.8f}, {R[0,1]:11.8f}, {R[0,2]:11.8f},\n"
+        f"                {R[1,0]:11.8f}, {R[1,1]:11.8f}, {R[1,2]:11.8f},\n"
+        f"                {R[2,0]:11.8f}, {R[2,1]:11.8f}, {R[2,2]:11.8f}]\n"
+    )
+
+
+def format_fastlivo2_snippet(res: CalibResult) -> str:
+    """Render ready-to-paste FAST-LIVO2 YAML snippet."""
+    R = res.R_LtoI
+    t = res.t_LinI
+    return (
+        "# FAST-LIVO2 configuration snippet\n"
+        "# Convention: p_imu = extrinsic_R * p_lidar + extrinsic_T\n"
+        "#             t_imu = t_lidar + imu_time_offset\n"
+        "extrin_calib:\n"
+        f"  extrinsic_T: [{t[0]:.8f}, {t[1]:.8f}, {t[2]:.8f}]\n"
+        f"  extrinsic_R: [{R[0,0]:11.8f}, {R[0,1]:11.8f}, {R[0,2]:11.8f},\n"
+        f"                {R[1,0]:11.8f}, {R[1,1]:11.8f}, {R[1,2]:11.8f},\n"
+        f"                {R[2,0]:11.8f}, {R[2,1]:11.8f}, {R[2,2]:11.8f}]\n"
+        "\n"
+        "time_offset:\n"
+        f"  imu_time_offset: {res.time_offset:.8f}\n"
+    )
+
+
+def format_ros2_static_tf_command(res: CalibResult) -> str:
+    """Render one-line ROS 2 tf2_ros static_transform_publisher command (parent=IMU, child=LiDAR)."""
+    imu_frame, lidar_frame = _resolve_frame_ids(res)
+    t = res.t_LinI
+    q = res.quat_xyzw
+    return (
+        "ros2 run tf2_ros static_transform_publisher "
+        f"--x {t[0]:.6f} --y {t[1]:.6f} --z {t[2]:.6f} "
+        f"--qx {q[0]:.8f} --qy {q[1]:.8f} --qz {q[2]:.8f} --qw {q[3]:.8f} "
+        f"--frame-id {imu_frame} --child-frame-id {lidar_frame}"
+    )
+
+
+def format_urdf_joint_snippet(res: CalibResult) -> str:
+    """Render URDF fixed <joint> from IMU (parent) to LiDAR (child), with rpy in radians."""
+    imu_frame, lidar_frame = _resolve_frame_ids(res)
+    t = res.t_LinI
+    # URDF rpy="roll pitch yaw" is extrinsic XYZ = Rz(yaw) @ Ry(pitch) @ Rx(roll) in radians
+    roll_rad, pitch_rad, yaw_rad = Rotation.from_matrix(res.R_LtoI).as_euler("xyz", degrees=False)
+    joint_name = f"{imu_frame}_to_{lidar_frame}_joint"
+    return (
+        f"<!-- Parent: {imu_frame} -> Child: {lidar_frame} (p_imu = R_LtoI * p_lidar + t_LinI; rpy in rad) -->\n"
+        f'<joint name="{joint_name}" type="fixed">\n'
+        f'  <parent link="{imu_frame}"/>\n'
+        f'  <child link="{lidar_frame}"/>\n'
+        f'  <origin xyz="{t[0]:.6f} {t[1]:.6f} {t[2]:.6f}" '
+        f'rpy="{roll_rad:.6f} {pitch_rad:.6f} {yaw_rad:.6f}"/>\n'
+        "</joint>\n"
+    )
+
+
+def save_extrinsic_yaml(res: CalibResult, out_path: Path) -> None:
+    """Write standalone lidar_imu_extrinsic.yaml matching repo format."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(content, encoding="utf-8")
+    out_path.write_text(format_extrinsic_yaml(res), encoding="utf-8")
 
 
 def save_fastlivo_yaml(res: CalibResult, template_path: Path, out_path: Path) -> None:

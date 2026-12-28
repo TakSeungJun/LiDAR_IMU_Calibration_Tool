@@ -1,15 +1,34 @@
-"""Synthetic rigid-body smoke tests for rotation, time-offset, and translation solvers."""
+"""Unit and synthetic rigid-body tests for LiDAR-IMU calibration, bag I/O, and HTML reporting."""
 
 from __future__ import annotations
 
+import json
+import re
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from li_calib.data_types import ImuStream
+from li_calib.bag_io import (
+    build_typestore,
+    detect_bag_format,
+    load_bag,
+    parse_livox_custom_msg,
+    resolve_topics,
+)
+from li_calib.cli import parse_args
+from li_calib.data_types import CalibResult, ImuStream, QualityReport
+from li_calib.exporter import format_urdf_joint_snippet
 from li_calib.odometry import OdometryResult
-from li_calib.solver import solve_rotation_and_time_offset, solve_translation_gravity_bias
+from li_calib.report import generate_html_report, save_html_report
+from li_calib.solver import (
+    compute_diagnostic_traces,
+    detect_anomalous_segments,
+    solve_rotation_and_time_offset,
+    solve_translation_gravity_bias,
+)
 
 
 def _make_synthetic_dataset(
@@ -77,6 +96,8 @@ def _make_synthetic_dataset(
         t0_epoch=0.0,
         raw_count=len(imu_t),
         hz=imu_hz,
+        frame_id="imu_link",
+        topic="/imu/data",
     )
 
     # LiDAR scan timestamps t_L satisfy t_imu = t_L + time_offset_true
@@ -118,6 +139,8 @@ class TestSyntheticRecovery(unittest.TestCase):
         self.assertLess(rot_err_deg, 0.05)
         self.assertAlmostEqual(rot_res["time_offset"], to_true, delta=5e-4)
         np.testing.assert_allclose(rot_res["gyro_bias"], bg_true, atol=5e-4)
+        self.assertIsNotNone(rot_res["sweep_offsets_ms"])
+        self.assertEqual(len(rot_res["sweep_offsets_ms"]), 51)
 
         trans_res = solve_translation_gravity_bias(
             odom,
@@ -164,6 +187,389 @@ class TestSyntheticRecovery(unittest.TestCase):
         )
         self.assertEqual(prior_res["trans_mode"], "prior")
         np.testing.assert_allclose(prior_res["t_LinI"], t_true, atol=1.5e-2)
+
+
+class TestBagFormatLivoxAndAutoTopics(unittest.TestCase):
+    def test_detect_bag_format(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bag_dir = root / "ros2_recording"
+            bag_dir.mkdir()
+            mcap_file = root / "recording.mcap"
+            db3_file = root / "recording.db3"
+            ros1_file = root / "legacy.bag"
+            bad_file = root / "notes.txt"
+            for f in (mcap_file, db3_file, ros1_file, bad_file):
+                f.write_bytes(b"")
+
+            self.assertEqual(detect_bag_format(bag_dir), "ros2_dir")
+            self.assertEqual(detect_bag_format(mcap_file), "ros2_mcap")
+            self.assertEqual(detect_bag_format(db3_file), "ros2_db3")
+            self.assertEqual(detect_bag_format(ros1_file), "ros1_bag")
+            with self.assertRaises(ValueError):
+                detect_bag_format(bad_file)
+            with self.assertRaises(FileNotFoundError):
+                detect_bag_format(root / "does_not_exist.mcap")
+
+    def test_parse_livox_custom_msg_v1_and_v2(self) -> None:
+        ts2 = build_typestore("ros2_mcap")
+        CP2 = ts2.types["livox_ros_driver2/msg/CustomPoint"]
+        CM2 = ts2.types["livox_ros_driver2/msg/CustomMsg"]
+        Header2 = ts2.types["std_msgs/msg/Header"]
+        Time2 = ts2.types["builtin_interfaces/msg/Time"]
+
+        # Header stamp = 100.000s, timebase = 100.002s (+2 ms shift)
+        pts = [
+            CP2(offset_time=0, x=0.0, y=0.0, z=0.0, reflectivity=0, tag=0, line=0),  # filtered (min_range)
+            CP2(offset_time=10_000_000, x=2.0, y=0.0, z=0.0, reflectivity=100, tag=0, line=0),
+            CP2(offset_time=50_000_000, x=3.0, y=4.0, z=0.0, reflectivity=120, tag=16, line=1),
+            CP2(offset_time=90_000_000, x=50.0, y=0.0, z=0.0, reflectivity=80, tag=0, line=2),  # filtered (max_range)
+            CP2(offset_time=95_000_000, x=float("nan"), y=1.0, z=1.0, reflectivity=0, tag=0, line=3),
+        ]
+        msg2 = CM2(
+            header=Header2(stamp=Time2(sec=100, nanosec=0), frame_id="livox_frame"),
+            timebase=100_002_000_000,
+            point_num=len(pts),
+            lidar_id=1,
+            rsvd=np.zeros(3, dtype=np.uint8),
+            points=pts,
+        )
+        raw_cdr = ts2.serialize_cdr(msg2, "livox_ros_driver2/msg/CustomMsg")
+        dec2 = ts2.deserialize_cdr(raw_cdr, "livox_ros_driver2/msg/CustomMsg")
+        xyz, rel_t, tf_name = parse_livox_custom_msg(dec2, min_range=0.5, max_range=40.0)
+        self.assertEqual(tf_name, "offset_time")
+        self.assertEqual(xyz.shape, (2, 3))
+        np.testing.assert_allclose(rel_t, [0.012, 0.052], atol=1e-9)
+
+        # Also verify driver v1 ROS 1 serialization roundtrip
+        ts1 = build_typestore("ros1_bag")
+        CP1 = ts1.types["livox_ros_driver/msg/CustomPoint"]
+        CM1 = ts1.types["livox_ros_driver/msg/CustomMsg"]
+        Header1 = ts1.types["std_msgs/msg/Header"]
+        Time1 = ts1.types["builtin_interfaces/msg/Time"]
+        msg1 = CM1(
+            header=Header1(seq=1, stamp=Time1(sec=20, nanosec=0), frame_id="livox_avia"),
+            timebase=0,
+            point_num=1,
+            lidar_id=0,
+            rsvd=np.zeros(3, dtype=np.uint8),
+            points=[CP1(offset_time=35_000_000, x=5.0, y=1.0, z=0.5, reflectivity=90, tag=0, line=0)],
+        )
+        raw_ros1 = ts1.serialize_ros1(msg1, "livox_ros_driver/msg/CustomMsg")
+        dec1 = ts1.deserialize_ros1(raw_ros1, "livox_ros_driver/msg/CustomMsg")
+        xyz1, rel_t1, _ = parse_livox_custom_msg(dec1, min_range=0.5, max_range=40.0)
+        self.assertEqual(xyz1.shape, (1, 3))
+        np.testing.assert_allclose(rel_t1, [0.035], atol=1e-9)
+
+    def test_load_single_mcap_and_db3_files_with_livox_and_auto_topics(self) -> None:
+        from rosbags.rosbag2 import StoragePlugin, Writer
+
+        ts = build_typestore("ros2_mcap")
+        CP = ts.types["livox_ros_driver2/msg/CustomPoint"]
+        CM = ts.types["livox_ros_driver2/msg/CustomMsg"]
+        ImuMsg = ts.types["sensor_msgs/msg/Imu"]
+        Header = ts.types["std_msgs/msg/Header"]
+        Time = ts.types["builtin_interfaces/msg/Time"]
+        Quat = ts.types["geometry_msgs/msg/Quaternion"]
+        Vec3 = ts.types["geometry_msgs/msg/Vector3"]
+
+        cov9 = np.zeros(9, dtype=np.float64)
+        base_sec = 1_700_000_000
+
+        with tempfile.TemporaryDirectory() as td:
+            for plugin, ext in ((StoragePlugin.MCAP, ".mcap"), (StoragePlugin.SQLITE3, ".db3")):
+                bag_dir = Path(td) / f"livox_{ext[1:]}"
+                with Writer(bag_dir, version=9, storage_plugin=plugin) as writer:
+                    c_lid = writer.add_connection(
+                        "/livox/lidar", "livox_ros_driver2/msg/CustomMsg", typestore=ts
+                    )
+                    c_imu = writer.add_connection("/livox/imu", "sensor_msgs/msg/Imu", typestore=ts)
+
+                    # 200 IMU messages at 100 Hz over 2.0 s
+                    for k in range(200):
+                        t_ns = base_sec * 1_000_000_000 + k * 10_000_000
+                        sec, nsec = divmod(t_ns, 1_000_000_000)
+                        imu_m = ImuMsg(
+                            header=Header(stamp=Time(sec=sec, nanosec=nsec), frame_id="livox_imu"),
+                            orientation=Quat(x=0.0, y=0.0, z=0.0, w=1.0),
+                            orientation_covariance=cov9,
+                            angular_velocity=Vec3(x=0.01, y=-0.02, z=0.03),
+                            angular_velocity_covariance=cov9,
+                            linear_acceleration=Vec3(x=0.0, y=0.0, z=9.81),
+                            linear_acceleration_covariance=cov9,
+                        )
+                        writer.write(c_imu, t_ns, ts.serialize_cdr(imu_m, "sensor_msgs/msg/Imu"))
+
+                    # 15 LiDAR scans at 10 Hz with 120 points each
+                    for s_i in range(15):
+                        t_ns = base_sec * 1_000_000_000 + s_i * 100_000_000
+                        sec, nsec = divmod(t_ns, 1_000_000_000)
+                        pts = [
+                            CP(
+                                offset_time=p_i * 800_000,
+                                x=2.0 + 0.05 * p_i,
+                                y=0.5 * np.sin(p_i),
+                                z=0.2 * np.cos(p_i),
+                                reflectivity=100,
+                                tag=0,
+                                line=p_i % 4,
+                            )
+                            for p_i in range(120)
+                        ]
+                        cm = CM(
+                            header=Header(stamp=Time(sec=sec, nanosec=nsec), frame_id="livox_frame"),
+                            timebase=t_ns,
+                            point_num=len(pts),
+                            lidar_id=1,
+                            rsvd=np.zeros(3, dtype=np.uint8),
+                            points=pts,
+                        )
+                        writer.write(
+                            c_lid, t_ns, ts.serialize_cdr(cm, "livox_ros_driver2/msg/CustomMsg")
+                        )
+
+                single_file = next(bag_dir.glob(f"*{ext}"))
+                lidar_stream, imu_stream = load_bag(
+                    single_file, lidar_topic="auto", imu_topic="auto", verbose=False
+                )
+                self.assertEqual(lidar_stream.topic, "/livox/lidar")
+                self.assertEqual(lidar_stream.msg_type, "livox_ros_driver2/msg/CustomMsg")
+                self.assertEqual(lidar_stream.time_field_name, "offset_time")
+                self.assertEqual(lidar_stream.frame_id, "livox_frame")
+                self.assertEqual(len(lidar_stream.scans), 15)
+                self.assertAlmostEqual(lidar_stream.time_offset_range[0], 0.0, places=6)
+                self.assertAlmostEqual(lidar_stream.time_offset_range[1], 119 * 0.0008, places=6)
+
+                self.assertEqual(imu_stream.topic, "/livox/imu")
+                self.assertEqual(imu_stream.frame_id, "livox_imu")
+                self.assertEqual(len(imu_stream.stamps), 200)
+
+    def test_topic_auto_detection_rules(self) -> None:
+        logs: list[str] = []
+        avail = {
+            "/livox/lidar": "livox_ros_driver2/msg/CustomMsg",
+            "/livox/imu": "sensor_msgs/msg/Imu",
+            "/tf": "tf2_msgs/msg/TFMessage",
+        }
+        lid, imu = resolve_topics(avail, "auto", "auto", log_fn=logs.append)
+        self.assertEqual((lid, imu), ("/livox/lidar", "/livox/imu"))
+        self.assertEqual(len(logs), 2)
+
+        # Multiple LiDAR topics where only one has messages -> auto picks non-empty one
+        avail_multi = {
+            "/velodyne_points": "sensor_msgs/msg/PointCloud2",
+            "/livox/lidar": "livox_ros_driver2/msg/CustomMsg",
+            "/imu": "sensor_msgs/msg/Imu",
+        }
+        lid2, imu2 = resolve_topics(
+            avail_multi,
+            "auto",
+            "auto",
+            msg_counts={"/velodyne_points": 0, "/livox/lidar": 150, "/imu": 3000},
+        )
+        self.assertEqual((lid2, imu2), ("/livox/lidar", "/imu"))
+
+        # Multiple active LiDAR topics -> clean ambiguity error listing both
+        with self.assertRaises(ValueError) as ctx:
+            resolve_topics(
+                avail_multi,
+                "auto",
+                "auto",
+                msg_counts={"/velodyne_points": 120, "/livox/lidar": 150, "/imu": 3000},
+            )
+        err_msg = str(ctx.exception)
+        self.assertIn("/velodyne_points", err_msg)
+        self.assertIn("/livox/lidar", err_msg)
+        self.assertIn("--lidar-topic", err_msg)
+
+        # Missing explicit topic -> error lists matching candidates
+        with self.assertRaises(ValueError) as ctx2:
+            resolve_topics(avail, "/wrong_lidar", "/livox/imu")
+        self.assertIn("/livox/lidar", str(ctx2.exception))
+
+
+class TestAnomalyRejectionAndHtmlReport(unittest.TestCase):
+    def test_anomaly_mount_flex_detection_and_recovery(self) -> None:
+        R_true = Rotation.from_euler("ZYX", [-88.0, 2.5, -1.5], degrees=True).as_matrix()
+        t_true = np.array([0.045, -0.015, -0.065], dtype=np.float64)
+        to_true = 0.018
+        bg_true = np.array([0.002, -0.001, 0.003], dtype=np.float64)
+        ba_true = np.array([0.12, -0.08, 0.05], dtype=np.float64)
+
+        odom, imu = _make_synthetic_dataset(
+            R_true, t_true, to_true, bg_true, ba_true, duration_s=24.0, noise_scale=0.5
+        )
+
+        # Inject a 3-second mount-flex / odometry-slip anomaly on [10.0s, 13.0s]
+        corrupted_poses = odom.poses.copy()
+        rng = np.random.default_rng(77)
+        for i, st in enumerate(odom.stamps):
+            if 10.0 <= st <= 13.0:
+                pert = Rotation.from_rotvec(rng.normal(0.0, np.radians(2.8), size=3)).as_matrix()
+                corrupted_poses[i, :3, :3] = corrupted_poses[i, :3, :3] @ pert
+
+        odom_anom = OdometryResult(
+            stamps=odom.stamps,
+            poses=corrupted_poses,
+            converged=odom.converged.copy(),
+            inlier_counts=odom.inlier_counts.copy(),
+            map_p2plane_median_m=0.008,
+            map_p2plane_rms_m=0.016,
+        )
+
+        rot_pre = solve_rotation_and_time_offset(odom_anom, imu, max_time_offset=0.15)
+        valid_mask, anomalies = detect_anomalous_segments(
+            odom_anom, imu, rot_pre["R_LtoI"], rot_pre["time_offset"], rot_pre["gyro_bias"]
+        )
+
+        self.assertGreaterEqual(len(anomalies), 1)
+        # Injected window [10.5, 12.5] should be masked out, while clean ends stay True
+        mid_bad = (odom_anom.stamps >= 10.5) & (odom_anom.stamps <= 12.5)
+        clean_early = (odom_anom.stamps >= 2.0) & (odom_anom.stamps <= 7.5)
+        clean_late = (odom_anom.stamps >= 16.0) & (odom_anom.stamps <= 21.5)
+        self.assertFalse(np.any(valid_mask[mid_bad]))
+        self.assertTrue(np.all(valid_mask[clean_early]))
+        self.assertTrue(np.all(valid_mask[clean_late]))
+
+        rot_clean = solve_rotation_and_time_offset(
+            odom_anom,
+            imu,
+            valid_scan_mask=valid_mask,
+            max_time_offset=0.15,
+            init_R=rot_pre["R_LtoI"],
+            init_to=rot_pre["time_offset"],
+            init_bg=rot_pre["gyro_bias"],
+        )
+        rot_err_deg = np.degrees(
+            np.linalg.norm(Rotation.from_matrix(R_true.T @ rot_clean["R_LtoI"]).as_rotvec())
+        )
+        self.assertLess(rot_err_deg, 0.15)
+
+    def test_html_report_generation_and_urdf_convention(self) -> None:
+        R_true = Rotation.from_euler("ZYX", [-91.2, 3.4, -2.1], degrees=True).as_matrix()
+        t_true = np.array([0.05, -0.02, -0.06], dtype=np.float64)
+        to_true = 0.021
+        bg_true = np.array([0.002, -0.002, 0.001], dtype=np.float64)
+        ba_true = np.array([0.11, -0.07, 0.04], dtype=np.float64)
+
+        odom, imu = _make_synthetic_dataset(
+            R_true, t_true, to_true, bg_true, ba_true, duration_s=20.0, noise_scale=0.5
+        )
+        rot = solve_rotation_and_time_offset(odom, imu, max_time_offset=0.15)
+        trans = solve_translation_gravity_bias(
+            odom,
+            imu,
+            R_LtoI=rot["R_LtoI"],
+            time_offset=rot["time_offset"],
+            gyro_bias=rot["gyro_bias"],
+            valid_scan_mask=odom.converged,
+        )
+        traces = compute_diagnostic_traces(
+            odom=odom,
+            imu=imu,
+            R_LtoI=rot["R_LtoI"],
+            time_offset=rot["time_offset"],
+            gyro_bias=rot["gyro_bias"],
+            valid_scan_mask=odom.converged,
+            max_time_offset=0.15,
+            sweep_pass1={
+                "offsets_ms": rot["sweep_offsets_ms"],
+                "costs_deg": rot["sweep_costs_deg"],
+            },
+        )
+        q_xyzw = Rotation.from_matrix(rot["R_LtoI"]).as_quat()
+        eul_deg = Rotation.from_matrix(rot["R_LtoI"]).as_euler("xyz", degrees=True)
+        report = QualityReport(
+            total_duration_s=19.0,
+            used_duration_s=19.0,
+            num_scans_total=len(odom.stamps),
+            num_scans_used=len(odom.stamps),
+            imu_hz=imu.hz,
+            lidar_hz=10.0,
+            imu_burst_merged=0,
+            rot_residual_rms_deg=rot["rot_rms_deg"],
+            rot_residual_median_deg=rot["rot_median_deg"],
+            rot_std_deg=rot["rot_std_deg"],
+            time_offset_std_ms=rot["time_offset_std_ms"],
+            trans_std_cm=trans["trans_std_cm"],
+            trans_snr=trans["trans_snr"],
+            trans_mode=trans["trans_mode"],
+            accel_residual_rms=trans["accel_rms"],
+            map_point_to_plane_median_cm=0.85,
+            map_point_to_plane_rms_cm=1.42,
+            anomalies=[],
+            warnings=[],
+            extra={
+                "t_free_estimate_m": trans["t_free_estimate"].tolist(),
+                "pass1_map_median_cm": 1.65,
+                "pass1_map_rms_cm": 2.90,
+                "lidar_frame_id": "livox_frame",
+                "imu_frame_id": "imu_link",
+                "lidar_msg_type": "livox_ros_driver2/msg/CustomMsg",
+                "lidar_time_field": "offset_time",
+                "max_time_offset_s": 0.15,
+                **traces,
+            },
+        )
+        calib_res = CalibResult(
+            R_LtoI=rot["R_LtoI"],
+            t_LinI=trans["t_LinI"],
+            quat_xyzw=q_xyzw,
+            euler_zyx_deg=eul_deg,
+            time_offset=rot["time_offset"],
+            gyro_bias=rot["gyro_bias"],
+            accel_bias=trans["accel_bias"],
+            gravity_in_world=trans["gravity_W"],
+            lidar_topic="/livox/lidar",
+            imu_topic="/livox/imu",
+            report=report,
+        )
+
+        # Verify URDF rpy convention reconstructs R_LtoI exactly
+        urdf = format_urdf_joint_snippet(calib_res)
+        m_rpy = re.search(r'rpy="([^"]+)"', urdf)
+        self.assertIsNotNone(m_rpy)
+        rpy_vals = [float(x) for x in m_rpy.group(1).split()]
+        R_reconstructed = Rotation.from_euler("xyz", rpy_vals, degrees=False).as_matrix()
+        np.testing.assert_allclose(R_reconstructed, calib_res.R_LtoI, atol=1e-5)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_html = Path(td) / "calib_report.html"
+            save_html_report(calib_res, out_html, source_label="synthetic.mcap")
+            doc = out_html.read_text(encoding="utf-8")
+
+        self.assertTrue(doc.startswith("<!DOCTYPE html>"))
+        # Zero external script/stylesheet links
+        self.assertNotRegex(doc, r"<(script|link)[^>]+https?://")
+        for expected_id in ("gyroX", "gyroY", "gyroZ", "sweepPlot", "resPlot", "snrPlot", "stdPlot"):
+            self.assertIn(f'id="{expected_id}"', doc)
+        for expected_tab in (
+            "Standalone YAML",
+            "FAST-LIO2",
+            "FAST-LIVO2",
+            "ROS 2 static_transform_publisher",
+            "ros2 run tf2_ros static_transform_publisher",
+            "&lt;joint",
+        ):
+            self.assertIn(expected_tab, doc)
+
+        # Embedded DATA payload must parse under strict JSON (no NaN/Infinity)
+        m_data = re.search(r"const DATA = (\{.*?\});", doc, flags=re.DOTALL)
+        self.assertIsNotNone(m_data)
+        parsed = json.loads(m_data.group(1))
+        self.assertGreater(len(parsed["gyro_trace"]["t_s"]), 50)
+        self.assertGreater(len(parsed["sweep_refined"]["offsets_ms"]), 50)
+
+    def test_cli_parse_args_defaults(self) -> None:
+        args = parse_args(["--bag", "demo.mcap"])
+        self.assertEqual(args.lidar_topic, "auto")
+        self.assertEqual(args.imu_topic, "auto")
+        self.assertIsNone(args.report)
+        self.assertFalse(args.no_report)
+
+        args2 = parse_args(["--bag", "demo.mcap", "--no-report", "--report", "out.html"])
+        self.assertTrue(args2.no_report)
+        self.assertEqual(args2.report, Path("out.html"))
 
 
 if __name__ == "__main__":

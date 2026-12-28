@@ -135,11 +135,15 @@ def solve_rotation_and_time_offset(
         bg0 = imu.static_gyro_bias.copy()
 
     # Step 1: Global coarse sweep over time offset using trimmed Kabsch SVD
+    sweep_offsets_ms: list[float] | None = None
+    sweep_costs_deg: list[float] | None = None
     if init_R is None or init_to is None:
         rot_table0 = ImuRotationTable(imu, bg0)
         best_cost = float("inf")
         best_R = np.eye(3)
         best_to = 0.0
+        sweep_offsets_ms = []
+        sweep_costs_deg = []
         for cand_to in np.linspace(-max_time_offset, max_time_offset, 51):
             R1 = rot_table0.evaluate_batch(t1 + cand_to)
             R2 = rot_table0.evaluate_batch(t2 + cand_to)
@@ -158,6 +162,8 @@ def solve_rotation_and_time_offset(
             # Trimmed median + lower-70% mean cost for global outlier immunity
             k70 = max(5, int(0.7 * len(err)))
             cost = float(np.mean(np.partition(err, k70)[:k70]))
+            sweep_offsets_ms.append(round(float(cand_to) * 1000.0, 3))
+            sweep_costs_deg.append(round(math.degrees(cost), 4))
             if cost < best_cost:
                 best_cost = cost
                 best_R = R_est
@@ -243,7 +249,136 @@ def solve_rotation_and_time_offset(
         "rot_std_deg": rot_std_deg,
         "time_offset_std_ms": to_std_ms,
         "num_pairs": len(t1),
+        "sweep_offsets_ms": sweep_offsets_ms,
+        "sweep_costs_deg": sweep_costs_deg,
     }
+
+
+def compute_diagnostic_traces(
+    odom: OdometryResult,
+    imu: ImuStream,
+    R_LtoI: np.ndarray,
+    time_offset: float,
+    gyro_bias: np.ndarray,
+    valid_scan_mask: np.ndarray,
+    max_time_offset: float = 0.25,
+    sweep_pass1: dict | None = None,
+    max_trace_points: int = 1200,
+) -> dict:
+    """Compute lightweight diagnostic traces (<20 ms) for HTML visual inspection.
+
+    Produces:
+      - ``gyro_trace``: per-step LiDAR angular velocity vs calibrated IMU angular velocity
+        ``R_LtoI^T (omega_IMU - b_g)`` evaluated at ``t + dt``, plus geodesic rotation residual (deg).
+      - ``sweep_refined``: global time-offset cost curve evaluated on the refined deskewed trajectory.
+      - ``sweep_pass1``: optional Pass 1 coarse Kabsch sweep curve for comparison.
+    """
+    rot_tab = ImuRotationTable(imu, gyro_bias)
+    stamps = odom.stamps
+    poses = odom.poses
+    k_scans = len(stamps)
+
+    t_lo = float(imu.stamps[0]) + abs(time_offset) + 0.02
+    t_hi = float(imu.stamps[-1]) - abs(time_offset) - 0.02
+
+    idx_list: list[int] = []
+    for i in range(k_scans - 1):
+        if not (odom.converged[i] and odom.converged[i + 1]):
+            continue
+        if stamps[i] < t_lo or stamps[i + 1] > t_hi:
+            continue
+        dt = float(stamps[i + 1] - stamps[i])
+        if 0.02 < dt <= 0.30:
+            idx_list.append(i)
+
+    gyro_trace: dict = {
+        "t_s": [],
+        "lidar_wx": [],
+        "lidar_wy": [],
+        "lidar_wz": [],
+        "imu_wx": [],
+        "imu_wy": [],
+        "imu_wz": [],
+        "rot_err_deg": [],
+        "used": [],
+    }
+
+    if idx_list:
+        idx = np.asarray(idx_list, dtype=np.int32)
+        t_a = stamps[idx]
+        t_b = stamps[idx + 1]
+        dts = t_b - t_a
+        t_mid = 0.5 * (t_a + t_b)
+
+        dR_L = np.einsum("nji,njk->nik", poses[idx, :3, :3], poses[idx + 1, :3, :3])
+        R1 = rot_tab.evaluate_batch(t_a + time_offset)
+        R2 = rot_tab.evaluate_batch(t_b + time_offset)
+        dR_I = np.einsum("nji,njk->nik", R1, R2)
+
+        phi_L = Rotation.from_matrix(dR_L).as_rotvec()
+        phi_I = Rotation.from_matrix(dR_I).as_rotvec()
+
+        w_L = phi_L / dts[:, None]
+        # R_LtoI^T @ (omega_IMU - b_g) for row vectors is w_I @ R_LtoI
+        w_I_in_L = (phi_I / dts[:, None]) @ R_LtoI
+
+        dR_pred = np.einsum("ij,njk,lk->nil", R_LtoI, dR_L, R_LtoI)
+        dR_err = np.einsum("nji,njk->nik", dR_I, dR_pred)
+        rot_err_deg = np.degrees(np.linalg.norm(Rotation.from_matrix(dR_err).as_rotvec(), axis=1))
+        used = valid_scan_mask[idx] & valid_scan_mask[idx + 1]
+
+        stride = max(1, int(math.ceil(len(t_mid) / max(1, max_trace_points))))
+        sl = slice(None, None, stride)
+        gyro_trace = {
+            "t_s": np.round(t_mid[sl], 4).tolist(),
+            "lidar_wx": np.round(w_L[sl, 0], 5).tolist(),
+            "lidar_wy": np.round(w_L[sl, 1], 5).tolist(),
+            "lidar_wz": np.round(w_L[sl, 2], 5).tolist(),
+            "imu_wx": np.round(w_I_in_L[sl, 0], 5).tolist(),
+            "imu_wy": np.round(w_I_in_L[sl, 1], 5).tolist(),
+            "imu_wz": np.round(w_I_in_L[sl, 2], 5).tolist(),
+            "rot_err_deg": np.round(rot_err_deg[sl], 4).tolist(),
+            "used": [bool(v) for v in used[sl]],
+        }
+
+    # Evaluate fast refined time-offset sweep curve across [-max_time_offset, +max_time_offset]
+    sweep_refined: dict | None = None
+    try:
+        t1, t2, _dR_L_pairs, phi_L_pairs = _extract_rotation_pairs(
+            odom,
+            imu,
+            lags=(1, 2, 4),
+            valid_scan_mask=valid_scan_mask,
+            max_time_margin=max_time_offset + 0.05,
+        )
+        grid = np.linspace(-max_time_offset, max_time_offset, 61)
+        if not np.any(np.isclose(grid, time_offset, atol=1e-4)):
+            grid = np.sort(np.append(grid, time_offset))
+
+        phi_L_in_I = phi_L_pairs @ R_LtoI.T
+        k70 = max(5, int(0.7 * len(phi_L_pairs)))
+        offsets_ms = []
+        costs_deg = []
+        for cand_to in grid:
+            R1_s = rot_tab.evaluate_batch(t1 + float(cand_to))
+            R2_s = rot_tab.evaluate_batch(t2 + float(cand_to))
+            dR_I_s = np.einsum("nji,njk->nik", R1_s, R2_s)
+            phi_I_s = Rotation.from_matrix(dR_I_s).as_rotvec()
+            err = np.linalg.norm(phi_L_in_I - phi_I_s, axis=1)
+            cost_rad = float(np.mean(np.partition(err, k70)[:k70]))
+            offsets_ms.append(round(float(cand_to) * 1000.0, 3))
+            costs_deg.append(round(math.degrees(cost_rad), 4))
+        sweep_refined = {"offsets_ms": offsets_ms, "costs_deg": costs_deg}
+    except Exception:
+        sweep_refined = None
+
+    out: dict = {
+        "gyro_trace": gyro_trace,
+        "sweep_refined": sweep_refined,
+    }
+    if sweep_pass1 is not None:
+        out["sweep_pass1"] = sweep_pass1
+    return out
 
 
 def detect_anomalous_segments(
@@ -815,6 +950,34 @@ def calibrate_lidar_imu(
     used_dur = used_scans / max(lidar.hz, 1.0)
     quat_xyzw = Rotation.from_matrix(rot2["R_LtoI"]).as_quat()  # [qx, qy, qz, qw]
 
+    sweep_pass1 = (
+        {"offsets_ms": rot1["sweep_offsets_ms"], "costs_deg": rot1["sweep_costs_deg"]}
+        if rot1.get("sweep_offsets_ms") is not None
+        else None
+    )
+    traces = compute_diagnostic_traces(
+        odom=odom2,
+        imu=imu,
+        R_LtoI=rot2["R_LtoI"],
+        time_offset=rot2["time_offset"],
+        gyro_bias=rot2["gyro_bias"],
+        valid_scan_mask=valid_mask,
+        max_time_offset=max_time_offset,
+        sweep_pass1=sweep_pass1,
+    )
+
+    extra = {
+        "t_free_estimate_m": trans["t_free_estimate"].tolist(),
+        "pass1_map_median_cm": float(odom1.map_p2plane_median_m * 100.0),
+        "pass1_map_rms_cm": float(odom1.map_p2plane_rms_m * 100.0),
+        "lidar_frame_id": lidar.frame_id,
+        "imu_frame_id": imu.frame_id,
+        "lidar_msg_type": lidar.msg_type,
+        "lidar_time_field": lidar.time_field_name,
+        "max_time_offset_s": float(max_time_offset),
+        **traces,
+    }
+
     report = QualityReport(
         total_duration_s=total_dur,
         used_duration_s=used_dur,
@@ -835,11 +998,7 @@ def calibrate_lidar_imu(
         map_point_to_plane_rms_cm=odom2.map_p2plane_rms_m * 100.0,
         anomalies=anomalies,
         warnings=warnings,
-        extra={
-            "t_free_estimate_m": trans["t_free_estimate"].tolist(),
-            "pass1_map_median_cm": odom1.map_p2plane_median_m * 100.0,
-            "pass1_map_rms_cm": odom1.map_p2plane_rms_m * 100.0,
-        },
+        extra=extra,
     )
 
     return CalibResult(

@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "lidar-imu-calib: ROS 2-Native Targetless LiDAR-IMU Spatiotemporal Calibration Tool"
+message: "If you use this software in your research or robotics project, please cite it as below."
+type: software
+authors:
+  - family-names: "Tak"
+    given-names: "SeungJun"
+    alias: "TakSeungJun"
+repository-code: "https://github.com/TakSeungJun/LiDAR_IMU_Calibration_Tool"
+url: "https://github.com/TakSeungJun/LiDAR_IMU_Calibration_Tool"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-28"
+keywords:
+  - ros2
+  - lidar
+  - imu
+  - calibration
+  - slam
+  - fast-lio2
+  - fast-livo2
+  - livox
+  - mcap

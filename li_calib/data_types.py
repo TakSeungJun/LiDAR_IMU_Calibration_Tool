@@ -21,6 +21,7 @@ class ImuStream:
     hz: float = 0.0
     max_gap: float = 0.0
     frame_id: str = ""
+    topic: str = ""
     static_accel_std: np.ndarray | None = None
     static_gyro_std: np.ndarray | None = None
     static_gyro_bias: np.ndarray | None = None
@@ -45,6 +46,8 @@ class LidarStream:
     hz: float = 0.0
     max_gap: float = 0.0
     frame_id: str = ""
+    topic: str = ""
+    msg_type: str = ""
     time_field_name: str | None = None
     time_offset_range: tuple[float, float] = (0.0, 0.0)
 

@@ -15,6 +15,8 @@ bags/
 *.mcap
 *.pcd
 *.ply
+calib_report.html
+lidar_imu_extrinsic.yaml
 
 # IDE
 .vscode/
