@@ -19,6 +19,7 @@ from .exporter import (
     format_ros2_static_tf_command,
     format_urdf_joint_snippet,
 )
+from .quality import assess_quality
 
 
 def _sanitize_json(obj: Any) -> Any:
@@ -58,43 +59,9 @@ def _fmt_num(val: float | None, fmt: str = ".3f", fallback: str = "N/A") -> str:
 
 
 def _assess_quality(res: CalibResult) -> tuple[str, str, str]:
-    """Return (status_code, label, badge_class) from quantitative calibration diagnostics."""
-    r = res.report
-    extra = r.extra if isinstance(r.extra, dict) else {}
-    max_to = float(extra.get("max_time_offset_s", 0.25) or 0.25)
-
-    max_rot_std = float(np.nanmax(r.rot_std_deg)) if len(r.rot_std_deg) else float("nan")
-    max_trans_std = float(np.nanmax(r.trans_std_cm)) if len(r.trans_std_cm) else float("nan")
-    min_snr = float(np.nanmin(r.trans_snr)) if len(r.trans_snr) else float("nan")
-    t_norm = float(np.linalg.norm(res.t_LinI))
-
-    severe = False
-    if math.isfinite(r.rot_residual_median_deg) and r.rot_residual_median_deg > 1.0:
-        severe = True
-    if math.isfinite(max_rot_std) and max_rot_std > 1.0:
-        severe = True
-    if abs(res.time_offset) > 0.90 * max_to:
-        severe = True
-    if r.trans_mode == "free" and t_norm > 0.5:
-        severe = True
-
-    if severe:
-        return ("LOW_CONFIDENCE", "LOW CONFIDENCE", "badge-err")
-
-    has_caution = bool(r.warnings) or bool(r.anomalies)
-    if math.isfinite(r.rot_residual_median_deg) and r.rot_residual_median_deg > 0.35:
-        has_caution = True
-    if math.isfinite(max_rot_std) and max_rot_std > 0.5:
-        has_caution = True
-    if r.trans_mode == "free":
-        if (math.isfinite(max_trans_std) and max_trans_std > 3.0) or (
-            math.isfinite(min_snr) and min_snr < 0.7
-        ):
-            has_caution = True
-
-    if has_caution:
-        return ("WARN", "CHECK WARNINGS", "badge-warn")
-    return ("PASS", "PASS", "badge-ok")
+    """Return (status_code, label, badge_class) using shared quality rules."""
+    q = assess_quality(res)
+    return (q["status"], q["label"], q["badge_class"])
 
 
 def _axis_stats(lidar_w: list[float], imu_w: list[float], used: list[bool]) -> tuple[float | None, float | None]:
@@ -244,6 +211,73 @@ def generate_html_report(res: CalibResult, source_label: str = "") -> str:
             '<div class="table-wrap"><table class="diag-table">'
             "<thead><tr><th>Window</th><th>Duration</th><th>Rot RMS</th><th>Scale Mismatch</th><th>Trigger</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>"
+        )
+
+    # Observability strip & cross-segment repeatability table
+    rot_obs = extra.get("rot_observability") or {}
+    trans_obs = extra.get("trans_observability") or {}
+    has_ppt = extra.get("has_per_point_time", True)
+    obs_pills = []
+    obs_pills.append(
+        f'<span class="obs-pill {"obs-ok" if has_ppt else "obs-warn"}">'
+        f'Per-point time: {"YES" if has_ppt else "MISSING"}</span>'
+    )
+    if rot_obs:
+        r_ok = bool(rot_obs.get("observable"))
+        obs_pills.append(
+            f'<span class="obs-pill {"obs-ok" if r_ok else "obs-err"}">'
+            f'Rot SVD: min_sv={_fmt_num(rot_obs.get("min_sv"), ".2f", "0")}, '
+            f'cond={_fmt_num(rot_obs.get("cond"), ".1f", "inf")}</span>'
+        )
+    if trans_obs:
+        t_ok = bool(trans_obs.get("observable"))
+        obs_pills.append(
+            f'<span class="obs-pill {"obs-ok" if t_ok else "obs-warn"}">'
+            f'Trans SVD: min_sv={_fmt_num(trans_obs.get("min_sv"), ".2f", "0")}, '
+            f'cond={_fmt_num(trans_obs.get("cond"), ".1f", "inf")}</span>'
+        )
+    obs_strip_html = f'<div class="obs-strip mono">{"".join(obs_pills)}</div>'
+
+    seg_cons = extra.get("segment_consistency") or {}
+    seg_table_html = ""
+    if seg_cons.get("available"):
+        s_rows = []
+        for seg in seg_cons.get("segments") or []:
+            rpy_v = seg.get("rpy_deg")
+            rpy_s = (
+                f"({rpy_v[0]:+.2f}, {rpy_v[1]:+.2f}, {rpy_v[2]:+.2f})&deg;"
+                if isinstance(rpy_v, list) and len(rpy_v) == 3
+                else "N/A"
+            )
+            t_v = seg.get("t_LinI_cm")
+            t_s = (
+                f"({t_v[0]:+.1f}, {t_v[1]:+.1f}, {t_v[2]:+.1f}) cm"
+                if isinstance(t_v, list) and len(t_v) == 3
+                else "N/A"
+            )
+            obs_lbl = "OK" if seg.get("observable") else "DEGEN"
+            s_rows.append(
+                "<tr>"
+                f'<td class="mono">#{seg["index"]} ({seg["t_start"]:.1f}s &ndash; {seg["t_end"]:.1f}s)</td>'
+                f'<td class="mono">{rpy_s}</td>'
+                f'<td class="mono">{_fmt_num(seg.get("time_offset_ms"), "+.2f")} ms</td>'
+                f'<td class="mono">{t_s}</td>'
+                f'<td class="mono">{_fmt_num(seg.get("rot_cond"), ".1f", "inf")} ({obs_lbl})</td>'
+                "</tr>"
+            )
+        t_spread = (
+            f" &middot; max &Delta;t = {_fmt_num(seg_cons.get('max_trans_diff_cm'), '.2f')} cm"
+            if seg_cons.get("max_trans_diff_cm") is not None
+            else ""
+        )
+        seg_table_html = (
+            '<div class="sub-section-title">Cross-Segment Repeatability '
+            f'({seg_cons["num_observable"]}/{seg_cons["num_segments"]} chunks: '
+            f'max &Delta;R = {_fmt_num(seg_cons.get("max_rot_diff_deg"), ".2f")}&deg; &middot; '
+            f'max &Delta;to = {_fmt_num(seg_cons.get("max_time_offset_diff_ms"), ".2f")} ms{t_spread})</div>'
+            '<div class="table-wrap"><table class="diag-table">'
+            "<thead><tr><th>Chunk</th><th>Euler ZYX</th><th>Time Offset</th><th>t_LinI</th><th>Rot Cond</th></tr></thead>"
+            f'<tbody>{"".join(s_rows)}</tbody></table></div>'
         )
 
     t_free = extra.get("t_free_estimate_m")
@@ -602,6 +636,23 @@ canvas.plot {{
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }}
+.obs-strip {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}}
+.obs-pill {{
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}}
+.obs-ok {{ background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }}
+.obs-warn {{ background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }}
+.obs-err {{ background: var(--err-bg); color: var(--err); border-color: var(--err); }}
 .table-wrap {{ overflow-x: auto; }}
 .diag-table {{
   width: 100%;
@@ -709,28 +760,28 @@ footer {{
     <div class="card">
       <div class="card-title"><span>Rotation (Euler ZYX)</span><span class="mono">LiDAR &rarr; IMU</span></div>
       <div class="kv-grid mono">
-        <span class="kv-k">Roll</span><span class="kv-v">{_fmt_num(eul[0], '+.3f')}&deg; &plusmn; {_fmt_num(rot_std[0], '.3f')}&deg;</span>
-        <span class="kv-k">Pitch</span><span class="kv-v">{_fmt_num(eul[1], '+.3f')}&deg; &plusmn; {_fmt_num(rot_std[1], '.3f')}&deg;</span>
-        <span class="kv-k">Yaw</span><span class="kv-v">{_fmt_num(eul[2], '+.3f')}&deg; &plusmn; {_fmt_num(rot_std[2], '.3f')}&deg;</span>
+        <span class="kv-k">Roll</span><span class="kv-v">{_fmt_num(eul[0], '+.3f')}&deg; &plusmn; {_fmt_num(rot_std[0], '.3f', 'UNOBS')}&deg;</span>
+        <span class="kv-k">Pitch</span><span class="kv-v">{_fmt_num(eul[1], '+.3f')}&deg; &plusmn; {_fmt_num(rot_std[1], '.3f', 'UNOBS')}&deg;</span>
+        <span class="kv-k">Yaw</span><span class="kv-v">{_fmt_num(eul[2], '+.3f')}&deg; &plusmn; {_fmt_num(rot_std[2], '.3f', 'UNOBS')}&deg;</span>
       </div>
       <div class="card-sub mono">
-        Rot residual: med {_fmt_num(r.rot_residual_median_deg, '.3f')}&deg; &middot; RMS {_fmt_num(r.rot_residual_rms_deg, '.3f')}&deg;
+        Formal 1&sigma; (model) &middot; res med {_fmt_num(r.rot_residual_median_deg, '.3f')}&deg; / RMS {_fmt_num(r.rot_residual_rms_deg, '.3f')}&deg;
       </div>
     </div>
 
     <div class="card">
       <div class="card-title"><span>Translation (t_LinI)</span><span class="mode-pill">{html.escape(r.trans_mode)}</span></div>
       <div class="kv-grid mono">
-        <span class="kv-k">X</span><span class="kv-v">{_fmt_num(t[0], '+.4f')} m (&plusmn;{_fmt_num(trans_std[0], '.2f')} cm)</span>
-        <span class="kv-k">Y</span><span class="kv-v">{_fmt_num(t[1], '+.4f')} m (&plusmn;{_fmt_num(trans_std[1], '.2f')} cm)</span>
-        <span class="kv-k">Z</span><span class="kv-v">{_fmt_num(t[2], '+.4f')} m (&plusmn;{_fmt_num(trans_std[2], '.2f')} cm)</span>
+        <span class="kv-k">X</span><span class="kv-v">{_fmt_num(t[0], '+.4f')} m (&plusmn;{_fmt_num(trans_std[0], '.2f', 'UNOBS')} cm)</span>
+        <span class="kv-k">Y</span><span class="kv-v">{_fmt_num(t[1], '+.4f')} m (&plusmn;{_fmt_num(trans_std[1], '.2f', 'UNOBS')} cm)</span>
+        <span class="kv-k">Z</span><span class="kv-v">{_fmt_num(t[2], '+.4f')} m (&plusmn;{_fmt_num(trans_std[2], '.2f', 'UNOBS')} cm)</span>
       </div>
       {free_note_html if free_note_html else f'<div class="card-sub mono">Accel fit RMS: {_fmt_num(r.accel_residual_rms, ".3f")} m/s&sup2;</div>'}
     </div>
 
     <div class="card">
       <div class="card-title"><span>Time Offset (&Delta;t)</span><span class="mono">t_imu = t_L + &Delta;t</span></div>
-      <div class="big-val mono">{_fmt_num(res.time_offset * 1000.0, '+.2f')} &plusmn; {_fmt_num(r.time_offset_std_ms, '.2f')} ms</div>
+      <div class="big-val mono">{_fmt_num(res.time_offset * 1000.0, '+.2f')} &plusmn; {_fmt_num(r.time_offset_std_ms, '.2f', 'UNOBS')} ms</div>
       <div class="kv-grid mono">
         <span class="kv-k">Seconds</span><span class="kv-v">{_fmt_num(res.time_offset, '+.6f')} s</span>
         <span class="kv-k">b_g</span><span class="kv-v" style="font-size:11.5px">({_fmt_num(res.gyro_bias[0], '+.4f')}, {_fmt_num(res.gyro_bias[1], '+.4f')}, {_fmt_num(res.gyro_bias[2], '+.4f')})</span>
@@ -756,10 +807,12 @@ footer {{
   <section class="section-card">
     <div class="section-head">
       <h2>Diagnostics &amp; Quality Checks</h2>
-      <span class="section-sub">Automatic mount-flex / anomaly rejection and observability checks</span>
+      <span class="section-sub">Observability SVD, cross-segment repeatability, and mount-flex rejection</span>
     </div>
+    {obs_strip_html}
     {warn_badges_html}
     {anomaly_table_html}
+    {seg_table_html}
   </section>
 
   <section class="section-card">

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import struct
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import yaml
 from scipy.spatial.transform import Rotation
 
 from li_calib.bag_io import (
@@ -18,18 +22,22 @@ from li_calib.bag_io import (
     detect_bag_format,
     load_bag,
     parse_livox_custom_msg,
+    parse_pointcloud2,
     resolve_topics,
 )
 from li_calib.cli import parse_args
-from li_calib.data_types import CalibResult, ImuStream, QualityReport
-from li_calib.exporter import format_urdf_joint_snippet
+from li_calib.data_types import CalibResult, ImuStream, LidarScan, LidarStream, QualityReport
+from li_calib.exporter import format_extrinsic_yaml, format_urdf_joint_snippet
 from li_calib.odometry import OdometryResult
+from li_calib.quality import assess_quality
 from li_calib.report import generate_html_report, save_html_report
 from li_calib.solver import (
     _resolve_preint_window_steps,
     _resolve_rotation_lags,
+    calibrate_lidar_imu,
     compute_diagnostic_traces,
     detect_anomalous_segments,
+    evaluate_segment_consistency,
     solve_rotation_and_time_offset,
     solve_translation_gravity_bias,
 )
@@ -714,6 +722,287 @@ class TestMultiSensorEdgeCases(unittest.TestCase):
                 valid_scan_mask=odom.converged,
             )
             np.testing.assert_allclose(trans_res["t_LinI"], t_true, atol=3e-3)
+
+
+class TestObservabilityAndReliability(unittest.TestCase):
+    def test_missing_per_point_time_has_zero_ramp_and_never_passes(self) -> None:
+        # Construct an XYZ-only PointCloud2 with NO per-point timestamp field
+        pts_in = np.array([[2.0, 0.0, 0.0], [3.0, 1.0, 0.0], [4.0, -1.0, 0.5]], dtype=np.float32)
+        raw_bytes = pts_in.tobytes()
+        pf = lambda name, off: SimpleNamespace(name=name, offset=off, datatype=7, count=1)
+        pc2 = SimpleNamespace(
+            header=SimpleNamespace(stamp=SimpleNamespace(sec=10, nanosec=0), frame_id="lidar"),
+            height=1,
+            width=len(pts_in),
+            fields=[pf("x", 0), pf("y", 4), pf("z", 8)],
+            is_bigendian=False,
+            point_step=12,
+            data=raw_bytes,
+        )
+        xyz, rel_t, tf_name = parse_pointcloud2(pc2, min_range=0.5, max_range=40.0)
+        self.assertIsNone(tf_name)
+        self.assertEqual(xyz.shape, (3, 3))
+        # Must NOT fabricate [-0.1, 0.0] ramp
+        np.testing.assert_allclose(rel_t, np.zeros(3), atol=1e-12)
+
+        # Even with tiny residuals and clean uncertainties, missing per-point time must NOT yield PASS
+        R_id = np.eye(3)
+        rep = QualityReport(
+            total_duration_s=20.0,
+            used_duration_s=20.0,
+            num_scans_total=200,
+            num_scans_used=200,
+            imu_hz=200.0,
+            lidar_hz=10.0,
+            imu_burst_merged=0,
+            rot_residual_rms_deg=0.05,
+            rot_residual_median_deg=0.04,
+            rot_std_deg=np.array([0.02, 0.02, 0.02]),
+            time_offset_std_ms=0.05,
+            trans_std_cm=np.array([0.5, 0.5, 0.5]),
+            trans_snr=np.array([2.0, 2.0, 2.0]),
+            trans_mode="free",
+            accel_residual_rms=0.05,
+            map_point_to_plane_median_cm=0.5,
+            map_point_to_plane_rms_cm=0.8,
+            warnings=[],
+            extra={
+                "has_per_point_time": False,
+                "rot_observability": {"min_sv": 5.0, "cond": 1.5, "observable": True},
+                "trans_observability": {"min_sv": 10.0, "cond": 1.5, "observable": True},
+            },
+        )
+        res = CalibResult(
+            R_LtoI=R_id,
+            t_LinI=np.array([0.05, 0.0, 0.0]),
+            quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0]),
+            euler_zyx_deg=np.zeros(3),
+            time_offset=0.02,
+            gyro_bias=np.zeros(3),
+            accel_bias=np.zeros(3),
+            gravity_in_world=np.array([0.0, 0.0, -9.81]),
+            lidar_topic="/lidar",
+            imu_topic="/imu",
+            report=rep,
+        )
+        qual = assess_quality(res)
+        self.assertNotEqual(qual["status"], "PASS")
+        self.assertEqual(qual["status"], "CHECK_WARNINGS")
+
+    def test_degenerate_one_axis_rotation_and_planar_translation_flagged_unobservable(self) -> None:
+        # Reproduce exact 1-axis Yaw degeneracy (true Yaw = 60 deg) AND arbitrary tilted 1-axis
+        R_true = Rotation.from_euler("ZYX", [60.0, 0.0, 0.0], degrees=True).as_matrix()
+        t_true = np.array([0.05, -0.03, -0.07], dtype=np.float64)
+        to_true = 0.020
+        g_W = np.array([0.0, 0.0, -9.81], dtype=np.float64)
+
+        for axis_name, axis in (
+            ("pure_z", np.array([0.0, 0.0, 1.0])),
+            ("tilted_111", np.array([1.0, 1.0, 1.0]) / math.sqrt(3.0)),
+        ):
+            imu_t = np.arange(0.0, 20.0, 1.0 / 200.0)
+            theta = 0.8 * np.sin(1.2 * imu_t) + 0.3 * np.sin(2.5 * imu_t)
+            omega_s = 0.8 * 1.2 * np.cos(1.2 * imu_t) + 0.3 * 2.5 * np.cos(2.5 * imu_t)
+
+            R_W_I = Rotation.from_rotvec(theta[:, None] * axis[None, :]).as_matrix()
+            gyro = omega_s[:, None] * axis[None, :]
+            # Planar XY motion (z = 0)
+            px = 0.4 * np.sin(1.1 * imu_t)
+            py = 0.35 * np.cos(1.4 * imu_t)
+            ax_w = -0.4 * (1.1 ** 2) * np.sin(1.1 * imu_t)
+            ay_w = -0.35 * (1.4 ** 2) * np.cos(1.4 * imu_t)
+            acc_w = np.column_stack([ax_w, ay_w, np.zeros_like(imu_t)])
+            accel = np.einsum("nji,nj->ni", R_W_I, acc_w - g_W[None, :])
+
+            imu = ImuStream(stamps=imu_t, gyro=gyro, accel=accel, t0_epoch=0.0, raw_count=len(imu_t), hz=200.0)
+
+            lid_t = np.arange(0.5, 19.5, 0.1)
+            t_ev = lid_t + to_true
+            th_l = 0.8 * np.sin(1.2 * t_ev) + 0.3 * np.sin(2.5 * t_ev)
+            R_W_I_l = Rotation.from_rotvec(th_l[:, None] * axis[None, :]).as_matrix()
+            p_W_I_l = np.column_stack([0.4 * np.sin(1.1 * t_ev), 0.35 * np.cos(1.4 * t_ev), np.zeros_like(t_ev)])
+            poses = np.repeat(np.eye(4)[None, :, :], len(lid_t), axis=0)
+            poses[:, :3, :3] = np.einsum("nij,jk->nik", R_W_I_l, R_true)
+            poses[:, :3, 3] = p_W_I_l + np.einsum("nij,j->ni", R_W_I_l, t_true)
+            odom = OdometryResult(
+                stamps=lid_t,
+                poses=poses,
+                converged=np.ones(len(lid_t), dtype=bool),
+                inlier_counts=np.full(len(lid_t), 2000, dtype=np.int32),
+                map_p2plane_median_m=0.005,
+                map_p2plane_rms_m=0.010,
+            )
+
+            rot_res = solve_rotation_and_time_offset(odom, imu, max_time_offset=0.15)
+            with self.subTest(axis=axis_name):
+                self.assertFalse(rot_res["rot_observability"]["observable"])
+                # Unobservable direction must report +inf, NEVER 0.0 via pinv
+                self.assertFalse(np.all(np.isfinite(rot_res["rot_std_deg"])))
+                self.assertTrue(any(math.isinf(float(v)) for v in rot_res["rot_std_deg"]))
+
+                trans_res = solve_translation_gravity_bias(
+                    odom,
+                    imu,
+                    R_LtoI=R_true,
+                    time_offset=to_true,
+                    gyro_bias=np.zeros(3),
+                    valid_scan_mask=odom.converged,
+                )
+                self.assertFalse(trans_res["trans_observability"]["observable"])
+                self.assertFalse(np.all(np.isfinite(trans_res["trans_std_cm"])))
+
+                rep = QualityReport(
+                    total_duration_s=19.0,
+                    used_duration_s=19.0,
+                    num_scans_total=len(lid_t),
+                    num_scans_used=len(lid_t),
+                    imu_hz=200.0,
+                    lidar_hz=10.0,
+                    imu_burst_merged=0,
+                    rot_residual_rms_deg=rot_res["rot_rms_deg"],
+                    rot_residual_median_deg=rot_res["rot_median_deg"],
+                    rot_std_deg=rot_res["rot_std_deg"],
+                    time_offset_std_ms=rot_res["time_offset_std_ms"],
+                    trans_std_cm=trans_res["trans_std_cm"],
+                    trans_snr=trans_res["trans_snr"],
+                    trans_mode="free",
+                    accel_residual_rms=trans_res["accel_rms"],
+                    map_point_to_plane_median_cm=0.5,
+                    map_point_to_plane_rms_cm=1.0,
+                    warnings=["Degenerate rotational excitation detected"],
+                    extra={
+                        "has_per_point_time": True,
+                        "rot_observability": rot_res["rot_observability"],
+                        "trans_observability": trans_res["trans_observability"],
+                    },
+                )
+                res = CalibResult(
+                    R_LtoI=rot_res["R_LtoI"],
+                    t_LinI=trans_res["t_LinI"],
+                    quat_xyzw=Rotation.from_matrix(rot_res["R_LtoI"]).as_quat(),
+                    euler_zyx_deg=Rotation.from_matrix(rot_res["R_LtoI"]).as_euler("xyz", degrees=True),
+                    time_offset=rot_res["time_offset"],
+                    gyro_bias=rot_res["gyro_bias"],
+                    accel_bias=trans_res["accel_bias"],
+                    gravity_in_world=trans_res["gravity_W"],
+                    lidar_topic="/lidar",
+                    imu_topic="/imu",
+                    report=rep,
+                )
+                self.assertEqual(assess_quality(res)["status"], "LOW_CONFIDENCE")
+
+                # YAML must remain strictly parseable with .inf for unobservable axes
+                parsed_yaml = yaml.safe_load(format_extrinsic_yaml(res))
+                self.assertEqual(parsed_yaml["diagnostics"]["quality_status"], "LOW_CONFIDENCE")
+                self.assertFalse(parsed_yaml["diagnostics"]["rot_observability"]["observable"])
+                self.assertTrue(any(math.isinf(v) for v in parsed_yaml["diagnostics"]["rot_std_deg"]))
+                self.assertGreaterEqual(len(parsed_yaml["diagnostics"]["warnings"]), 1)
+
+    def test_segment_consistency_clean_vs_drifted_and_yaml_diagnostics(self) -> None:
+        R_true = Rotation.from_euler("ZYX", [-92.0, 2.0, -1.5], degrees=True).as_matrix()
+        t_true = np.array([0.04, -0.02, -0.06], dtype=np.float64)
+        to_true = 0.020
+        bg_true = np.array([0.001, -0.002, 0.002], dtype=np.float64)
+        ba_true = np.array([0.10, -0.08, 0.05], dtype=np.float64)
+
+        odom, imu = _make_synthetic_dataset(
+            R_true, t_true, to_true, bg_true, ba_true, duration_s=24.0, noise_scale=0.0
+        )
+        rot = solve_rotation_and_time_offset(odom, imu, max_time_offset=0.15)
+        trans = solve_translation_gravity_bias(
+            odom,
+            imu,
+            R_LtoI=rot["R_LtoI"],
+            time_offset=rot["time_offset"],
+            gyro_bias=rot["gyro_bias"],
+            valid_scan_mask=odom.converged,
+        )
+        cons_clean = evaluate_segment_consistency(
+            odom=odom,
+            imu=imu,
+            valid_scan_mask=odom.converged,
+            R_init=rot["R_LtoI"],
+            time_offset_init=rot["time_offset"],
+            gyro_bias_init=rot["gyro_bias"],
+            max_time_offset=0.15,
+        )
+        self.assertTrue(cons_clean["available"])
+        self.assertLess(cons_clean["max_rot_diff_deg"], 0.15)
+        self.assertLess(cons_clean["max_time_offset_diff_ms"], 1.0)
+        self.assertLess(cons_clean["max_trans_diff_cm"], 1.0)
+
+        # Simulate a 4-degree permanent mount slip halfway through the recording
+        R_slip = Rotation.from_euler("z", 4.0, degrees=True).as_matrix()
+        slipped_poses = odom.poses.copy()
+        half = len(odom.stamps) // 2
+        slipped_poses[half:, :3, :3] = np.einsum("nij,jk->nik", slipped_poses[half:, :3, :3], R_slip)
+        odom_slip = OdometryResult(
+            stamps=odom.stamps,
+            poses=slipped_poses,
+            converged=odom.converged.copy(),
+            inlier_counts=odom.inlier_counts.copy(),
+            map_p2plane_median_m=0.006,
+            map_p2plane_rms_m=0.012,
+        )
+        cons_slip = evaluate_segment_consistency(
+            odom=odom_slip,
+            imu=imu,
+            valid_scan_mask=odom_slip.converged,
+            R_init=rot["R_LtoI"],
+            time_offset_init=rot["time_offset"],
+            gyro_bias_init=rot["gyro_bias"],
+            max_time_offset=0.15,
+        )
+        self.assertTrue(cons_slip["available"])
+        self.assertGreater(cons_slip["max_rot_diff_deg"], 3.0)
+
+        # Verify YAML persists segment_consistency & PASS status on clean data
+        rep_clean = QualityReport(
+            total_duration_s=23.0,
+            used_duration_s=23.0,
+            num_scans_total=len(odom.stamps),
+            num_scans_used=len(odom.stamps),
+            imu_hz=200.0,
+            lidar_hz=10.0,
+            imu_burst_merged=0,
+            rot_residual_rms_deg=rot["rot_rms_deg"],
+            rot_residual_median_deg=rot["rot_median_deg"],
+            rot_std_deg=rot["rot_std_deg"],
+            time_offset_std_ms=rot["time_offset_std_ms"],
+            trans_std_cm=trans["trans_std_cm"],
+            trans_snr=trans["trans_snr"],
+            trans_mode="free",
+            accel_residual_rms=trans["accel_rms"],
+            map_point_to_plane_median_cm=0.5,
+            map_point_to_plane_rms_cm=0.9,
+            warnings=[],
+            extra={
+                "has_per_point_time": True,
+                "rot_observability": rot["rot_observability"],
+                "trans_observability": trans["trans_observability"],
+                "segment_consistency": cons_clean,
+            },
+        )
+        res_clean = CalibResult(
+            R_LtoI=rot["R_LtoI"],
+            t_LinI=trans["t_LinI"],
+            quat_xyzw=Rotation.from_matrix(rot["R_LtoI"]).as_quat(),
+            euler_zyx_deg=Rotation.from_matrix(rot["R_LtoI"]).as_euler("xyz", degrees=True),
+            time_offset=rot["time_offset"],
+            gyro_bias=rot["gyro_bias"],
+            accel_bias=trans["accel_bias"],
+            gravity_in_world=trans["gravity_W"],
+            lidar_topic="/lidar",
+            imu_topic="/imu",
+            report=rep_clean,
+        )
+        self.assertEqual(assess_quality(res_clean)["status"], "PASS")
+        parsed_clean = yaml.safe_load(format_extrinsic_yaml(res_clean))
+        self.assertEqual(parsed_clean["diagnostics"]["quality_status"], "PASS")
+        self.assertTrue(parsed_clean["diagnostics"]["has_per_point_time"])
+        self.assertEqual(parsed_clean["diagnostics"]["warnings"], [])
+        self.assertIn("segment_consistency", parsed_clean["diagnostics"])
+        self.assertLess(parsed_clean["diagnostics"]["segment_consistency"]["max_rot_diff_deg"], 0.15)
 
 
 if __name__ == "__main__":

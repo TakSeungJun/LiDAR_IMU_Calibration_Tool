@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lidar-imu-calib"
-version = "0.1.1"
+version = "0.2.0"
 description = "Fast, ROS 2-native targetless LiDAR-IMU spatiotemporal calibration tool with HTML diagnostics"
 readme = "README.md"
 license = "MIT"

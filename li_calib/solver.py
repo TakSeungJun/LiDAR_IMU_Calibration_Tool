@@ -23,6 +23,15 @@ from scipy.spatial.transform import Rotation
 
 from .data_types import AnomalySegment, CalibResult, ImuStream, LidarStream, QualityReport
 from .odometry import ImuRotationTable, OdometryResult, refine_odometry_gicp, run_lidar_odometry
+from .quality import (
+    ROT_COND_SEVERE,
+    ROT_COND_WARN,
+    ROT_MIN_SV_SEVERE,
+    ROT_MIN_SV_WARN,
+    SEG_ROT_DIFF_WARN_DEG,
+    SEG_TO_DIFF_WARN_MS,
+    SEG_TRANS_DIFF_WARN_CM,
+)
 
 
 def _rot_to_euler_zyx_deg(R: np.ndarray) -> np.ndarray:
@@ -38,6 +47,94 @@ def _skew(v: np.ndarray) -> np.ndarray:
         [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]],
         dtype=np.float64,
     )
+
+
+def _observability_std_from_jacobian(
+    J: np.ndarray,
+    sigma_res: float,
+    scale_factor: float = 1.0,
+    null_sv_tol: float = 1e-4,
+    col_norm_tol: float = 1e-8,
+) -> np.ndarray:
+    """Compute formal 1-sigma parameter std without zeroing unobservable nullspace modes.
+
+    Unlike ``np.linalg.pinv(J.T @ J)`` (which silently sets variance along zero-singular-value
+    directions to 0.0), any parameter with non-negligible projection onto a null singular mode
+    or near-zero Jacobian column receives ``+inf`` uncertainty.
+    """
+    n_rows, n_params = J.shape
+    stds = np.full(n_params, float("inf"), dtype=np.float64)
+    if n_rows < n_params or n_params == 0:
+        return stds
+
+    col_norms = np.linalg.norm(J, axis=0)
+    active_idx = np.where(col_norms > col_norm_tol)[0]
+    if len(active_idx) == 0:
+        return stds
+
+    J_n = J[:, active_idx] / col_norms[active_idx][None, :]
+    _U, s, Vt = np.linalg.svd(J_n, full_matrices=False)
+    if len(s) < len(active_idx):
+        return stds
+
+    null_mask = s < null_sv_tol
+    obs_mask = ~null_mask
+    has_null = bool(np.any(null_mask))
+    inv_s2 = 1.0 / (s[obs_mask] ** 2) if np.any(obs_mask) else np.array([], dtype=np.float64)
+
+    for j, k in enumerate(active_idx):
+        if has_null and bool(np.any(np.abs(Vt[null_mask, j]) > 1e-3)):
+            stds[k] = float("inf")
+            continue
+        if len(inv_s2) == 0:
+            stds[k] = float("inf")
+            continue
+        var_norm = float(np.sum((Vt[obs_mask, j] ** 2) * inv_s2))
+        var_k = (sigma_res ** 2) * scale_factor * var_norm / (col_norms[k] ** 2)
+        stds[k] = math.sqrt(max(var_k, 0.0))
+
+    return stds
+
+
+def _block_observability(
+    J_block: np.ndarray,
+    stds_block: np.ndarray,
+    min_sv_severe: float,
+    cond_severe: float,
+    rel_null_tol: float = 1e-3,
+    abs_null_tol: float = 1e-4,
+) -> tuple[np.ndarray, dict]:
+    """Check physical 3-DOF block SVD and mark degenerate axes as +inf uncertainty."""
+    stds_out = np.asarray(stds_block, dtype=np.float64).copy()
+    _u, s, Vt = np.linalg.svd(J_block, full_matrices=False)
+    s_list = [float(v) for v in s]
+    max_sv = s_list[0] if s_list else 0.0
+    min_sv = s_list[-1] if len(s_list) == J_block.shape[1] else 0.0
+    cond = (max_sv / min_sv) if min_sv > 1e-12 else float("inf")
+
+    # Even if sigma_res == 0 on noiseless synthetic tests, rank-deficient block modes are unobservable.
+    null_thresh = max(rel_null_tol * max_sv, abs_null_tol)
+    for mode_i, sv in enumerate(s_list):
+        if sv < null_thresh:
+            for ax in range(J_block.shape[1]):
+                if abs(float(Vt[mode_i, ax])) > 1e-2:
+                    stds_out[ax] = float("inf")
+
+    observable = (
+        len(s_list) == J_block.shape[1]
+        and min_sv >= min_sv_severe
+        and math.isfinite(cond)
+        and cond <= cond_severe
+        and bool(np.all(np.isfinite(stds_out)))
+    )
+    info = {
+        "singular_values": [round(v, 4) for v in s_list],
+        "min_sv": round(min_sv, 4),
+        "max_sv": round(max_sv, 4),
+        "cond": round(cond, 2) if math.isfinite(cond) else float("inf"),
+        "observable": observable,
+    }
+    return stds_out, info
 
 
 def _kabsch_so3(src_vecs: np.ndarray, dst_vecs: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
@@ -254,21 +351,45 @@ def solve_rotation_and_time_offset(
     to_opt = float(sol.x[3])
     bg_opt = sol.x[4:7].copy()
 
-    # Compute formal 1-sigma covariance from Jacobian at optimum
+    # Compute observability-aware formal 1-sigma covariance from Jacobian at optimum
     J = sol.jac
     res_unweighted = residuals_fn(sol.x).reshape(-1, 3) / pair_weights[:, None]
     err_deg = np.degrees(np.linalg.norm(res_unweighted, axis=1))
     # Robust residual scale estimate (MAD)
     sigma_res = 1.4826 * float(np.median(np.abs(sol.fun)))
-    dof = max(1, len(sol.fun) - len(sol.x))
+    # Multi-lag pairs reuse each scan ~len(use_lags) times; inflate variance accordingly
+    if valid_scan_mask is None:
+        n_unique_scans = max(1, int(odom.converged.sum()))
+    else:
+        n_unique_scans = max(1, int((valid_scan_mask & odom.converged).sum()))
+    rot_overlap_factor = max(1.0, len(t1) / float(n_unique_scans))
+
     try:
-        JTJ = J.T @ J
-        cov = np.linalg.pinv(JTJ) * (sigma_res ** 2)
-        rot_std_deg = np.degrees(np.sqrt(np.maximum(np.diag(cov[:3, :3]), 0.0)))
-        to_std_ms = float(math.sqrt(max(cov[3, 3], 0.0)) * 1000.0)
+        param_stds = _observability_std_from_jacobian(
+            J, sigma_res=sigma_res, scale_factor=rot_overlap_factor
+        )
+        rot_std_rad, rot_obs = _block_observability(
+            J[:, 0:3],
+            param_stds[0:3],
+            min_sv_severe=ROT_MIN_SV_SEVERE,
+            cond_severe=ROT_COND_SEVERE,
+        )
+        rot_std_deg = np.degrees(rot_std_rad)
+        to_col_norm = float(np.linalg.norm(J[:, 3]))
+        if to_col_norm < 1e-4:
+            to_std_ms = float("inf")
+        else:
+            to_std_ms = float(param_stds[3] * 1000.0)
     except Exception:
-        rot_std_deg = np.array([float("nan")] * 3)
-        to_std_ms = float("nan")
+        rot_std_deg = np.array([float("inf")] * 3)
+        to_std_ms = float("inf")
+        rot_obs = {
+            "singular_values": [0.0, 0.0, 0.0],
+            "min_sv": 0.0,
+            "max_sv": 0.0,
+            "cond": float("inf"),
+            "observable": False,
+        }
 
     # Compute lag-1 consecutive scan residuals for reporting & anomaly detection
     dt_med = _median_scan_dt(odom.stamps)
@@ -286,6 +407,7 @@ def solve_rotation_and_time_offset(
         "rot_median_deg": float(np.median(lag1_deg)),
         "rot_std_deg": rot_std_deg,
         "time_offset_std_ms": to_std_ms,
+        "rot_observability": rot_obs,
         "num_pairs": len(t1),
         "sweep_offsets_ms": sweep_offsets_ms,
         "sweep_costs_deg": sweep_costs_deg,
@@ -730,17 +852,33 @@ def solve_translation_gravity_bias(
     sigma_acc = max(1.4826 * float(np.median(np.abs(r_free))), 0.03)
     acc_rms = float(np.sqrt(np.mean(r_free ** 2)))
 
-    # Data-only formal 1-sigma uncertainty for translation (always computed on unconstrained data J!)
+    # Data-only observability-aware formal 1-sigma uncertainty for translation
     # Account for overlapping multi-window correlation (~1 independent interval per 0.5 s)
     n_unique_scans = max(1, int(valid_scan_mask.sum()))
     n_indep = max(n_unique_scans * dt_med / 0.5, 1.0)
     overlap_factor = max(1.0, len(rhs_list) / n_indep)
     try:
         J_free = sol_free.jac
-        cov_free = np.linalg.pinv(J_free.T @ J_free) * (sigma_acc ** 2) * overlap_factor
-        trans_std_m = np.sqrt(np.maximum(np.diag(cov_free[:3, :3]), 0.0))
+        param_stds_t = _observability_std_from_jacobian(
+            J_free, sigma_res=sigma_acc, scale_factor=overlap_factor
+        )
+        trans_std_m, trans_obs = _block_observability(
+            J_free[:, 0:3],
+            param_stds_t[0:3],
+            min_sv_severe=0.05,
+            cond_severe=50.0,
+            rel_null_tol=1e-3,
+            abs_null_tol=1e-3,
+        )
     except Exception:
-        trans_std_m = np.array([float("nan")] * 3)
+        trans_std_m = np.array([float("inf")] * 3)
+        trans_obs = {
+            "singular_values": [0.0, 0.0, 0.0],
+            "min_sv": 0.0,
+            "max_sv": 0.0,
+            "cond": float("inf"),
+            "observable": False,
+        }
 
     # Lever-arm SNR proxy for a typical 5 cm lever arm: (RMS_lever_accel * 0.05 m) / sigma_acc
     lever_rms_per_m = np.sqrt(np.mean(np.square(np.asarray(lever_accel_signals)), axis=0))
@@ -796,9 +934,156 @@ def solve_translation_gravity_bias(
         "trans_std_cm": trans_std_m * 100.0,
         "trans_snr": trans_snr,
         "trans_mode": trans_mode,
+        "trans_observability": trans_obs,
         "accel_rms": acc_rms,
         "t_free_estimate": sol_free.x[0:3].copy(),
         "num_windows": len(rhs_list),
+    }
+
+
+def evaluate_segment_consistency(
+    odom: OdometryResult,
+    imu: ImuStream,
+    valid_scan_mask: np.ndarray,
+    R_init: np.ndarray,
+    time_offset_init: float,
+    gyro_bias_init: np.ndarray,
+    max_time_offset: float = 0.25,
+    gravity_norm: float = 9.81,
+    prior_t: np.ndarray | None = None,
+    prior_t_sigma: float = 0.03,
+    fix_t: np.ndarray | None = None,
+) -> dict:
+    """Split clean scans into 2-3 temporal chunks and measure cross-segment repeatability.
+
+    Reuses already-computed odometry (<0.3 s overhead) so systematic drift, mount flex,
+    or under-excited intervals surface directly as empirical spread rather than being hidden
+    behind optimistic model 1-sigma estimates.
+    """
+    mask = valid_scan_mask & odom.converged
+    valid_idx = np.where(mask)[0]
+    if len(valid_idx) < 60:
+        return {"available": False, "reason": "too few clean scans for multi-segment split"}
+
+    stamps = odom.stamps
+    used_span = float(stamps[valid_idx[-1]] - stamps[valid_idx[0]])
+    if used_span < 12.0:
+        return {"available": False, "reason": f"clean span ({used_span:.1f}s) < 12s"}
+
+    n_segs = 3 if (used_span >= 36.0 and len(valid_idx) >= 180) else 2
+    chunks = np.array_split(valid_idx, n_segs)
+
+    seg_records: list[dict] = []
+    obs_rots: list[np.ndarray] = []
+    obs_tos_ms: list[float] = []
+    obs_ts_cm: list[np.ndarray] = []
+
+    for seg_i, ch_idx in enumerate(chunks, start=1):
+        if len(ch_idx) < 20:
+            continue
+        seg_mask = np.zeros_like(mask, dtype=bool)
+        seg_mask[ch_idx] = True
+        t_start = float(stamps[ch_idx[0]])
+        t_end = float(stamps[ch_idx[-1]])
+        try:
+            r_seg = solve_rotation_and_time_offset(
+                odom,
+                imu,
+                valid_scan_mask=seg_mask,
+                max_time_offset=max_time_offset,
+                init_R=R_init,
+                init_to=time_offset_init,
+                init_bg=gyro_bias_init,
+            )
+            r_obs = r_seg["rot_observability"]
+            is_obs = bool(r_obs.get("observable", False))
+            rpy = _rot_to_euler_zyx_deg(r_seg["R_LtoI"])
+            to_ms = float(r_seg["time_offset"] * 1000.0)
+
+            t_cm: list[float] | None = None
+            if is_obs:
+                obs_rots.append(r_seg["R_LtoI"])
+                obs_tos_ms.append(to_ms)
+                try:
+                    t_seg = solve_translation_gravity_bias(
+                        odom,
+                        imu,
+                        R_LtoI=r_seg["R_LtoI"],
+                        time_offset=r_seg["time_offset"],
+                        gyro_bias=r_seg["gyro_bias"],
+                        valid_scan_mask=seg_mask,
+                        gravity_norm=gravity_norm,
+                        prior_t=prior_t,
+                        prior_t_sigma=prior_t_sigma,
+                        fix_t=fix_t,
+                    )
+                    t_vec_cm = t_seg["t_LinI"] * 100.0
+                    t_cm = [round(float(v), 2) for v in t_vec_cm]
+                    obs_ts_cm.append(t_vec_cm)
+                except Exception:
+                    t_cm = None
+
+            seg_records.append(
+                {
+                    "index": seg_i,
+                    "t_start": round(t_start, 2),
+                    "t_end": round(t_end, 2),
+                    "rpy_deg": [round(float(v), 3) for v in rpy],
+                    "time_offset_ms": round(to_ms, 3),
+                    "t_LinI_cm": t_cm,
+                    "rot_cond": r_obs.get("cond"),
+                    "observable": is_obs,
+                }
+            )
+        except Exception:
+            seg_records.append(
+                {
+                    "index": seg_i,
+                    "t_start": round(t_start, 2),
+                    "t_end": round(t_end, 2),
+                    "rpy_deg": None,
+                    "time_offset_ms": None,
+                    "t_LinI_cm": None,
+                    "rot_cond": float("inf"),
+                    "observable": False,
+                }
+            )
+
+    if len(obs_rots) < 2:
+        return {
+            "available": False,
+            "reason": f"only {len(obs_rots)}/{len(seg_records)} segments had full 3-axis observability",
+            "num_segments": len(seg_records),
+            "num_observable": len(obs_rots),
+            "segments": seg_records,
+        }
+
+    max_rot_diff_deg = 0.0
+    for i in range(len(obs_rots)):
+        for j in range(i + 1, len(obs_rots)):
+            ang = math.degrees(
+                float(np.linalg.norm(Rotation.from_matrix(obs_rots[i].T @ obs_rots[j]).as_rotvec()))
+            )
+            max_rot_diff_deg = max(max_rot_diff_deg, ang)
+
+    max_to_diff_ms = float(max(obs_tos_ms) - min(obs_tos_ms))
+
+    max_trans_diff_cm: float | None = None
+    if len(obs_ts_cm) >= 2:
+        md = 0.0
+        for i in range(len(obs_ts_cm)):
+            for j in range(i + 1, len(obs_ts_cm)):
+                md = max(md, float(np.linalg.norm(obs_ts_cm[i] - obs_ts_cm[j])))
+        max_trans_diff_cm = round(md, 2)
+
+    return {
+        "available": True,
+        "num_segments": len(seg_records),
+        "num_observable": len(obs_rots),
+        "max_rot_diff_deg": round(max_rot_diff_deg, 3),
+        "max_time_offset_diff_ms": round(max_to_diff_ms, 3),
+        "max_trans_diff_cm": max_trans_diff_cm,
+        "segments": seg_records,
     }
 
 
@@ -836,8 +1121,12 @@ def calibrate_lidar_imu(
             )
 
     total_dur = float(lidar.scans[-1].stamp - lidar.scans[0].stamp)
-    mean_rel_time = float(
-        np.mean([float(np.mean(s.rel_times)) for s in lidar.scans if len(s.rel_times) > 0])
+    rel_span = abs(float(lidar.time_offset_range[1]) - float(lidar.time_offset_range[0]))
+    has_per_point_time = (lidar.time_field_name is not None) and (rel_span > 1e-4)
+    mean_rel_time = (
+        float(np.mean([float(np.mean(s.rel_times)) for s in lidar.scans if len(s.rel_times) > 0]))
+        if has_per_point_time
+        else 0.0
     )
 
     log(
@@ -961,8 +1250,44 @@ def calibrate_lidar_imu(
         fix_t=fix_t,
     )
 
+    seg_consistency = evaluate_segment_consistency(
+        odom=odom2,
+        imu=imu,
+        valid_scan_mask=valid_mask,
+        R_init=rot2["R_LtoI"],
+        time_offset_init=rot2["time_offset"],
+        gyro_bias_init=rot2["gyro_bias"],
+        max_time_offset=max_time_offset,
+        gravity_norm=gravity_norm,
+        prior_t=prior_t,
+        prior_t_sigma=prior_t_sigma,
+        fix_t=fix_t,
+    )
+
     # Assemble quality warnings
     warnings: list[str] = []
+    if not has_per_point_time:
+        warnings.append(
+            "LiDAR scans have no varying per-point timestamps; per-point deskewing was skipped "
+            "and time_offset carries an unresolvable ±0.5*T_scan header-stamp ambiguity "
+            "(scan start vs scan end). Provide per-point timestamps for reliable time_offset."
+        )
+    rot_obs = rot2["rot_observability"]
+    if not rot_obs["observable"]:
+        warnings.append(
+            f"Degenerate rotational excitation detected (min_sv={rot_obs['min_sv']}, "
+            f"cond={rot_obs['cond']}); at least one rotation axis is unobservable. "
+            "Record strong rotations across all 3 axes (Roll, Pitch, Yaw)."
+        )
+    elif rot_obs["min_sv"] < ROT_MIN_SV_WARN or rot_obs["cond"] > ROT_COND_WARN:
+        warnings.append(
+            f"Weak 3-axis rotational excitation (min_sv={rot_obs['min_sv']}, "
+            f"cond={rot_obs['cond']}). Add stronger Roll/Pitch/Yaw motion for higher confidence."
+        )
+    if not math.isfinite(rot2["time_offset_std_ms"]):
+        warnings.append(
+            "Time offset is unobservable (insufficient angular acceleration variation)."
+        )
     if anomalies:
         tot_bad = sum(s.t_end - s.t_start for s in anomalies)
         warnings.append(
@@ -983,17 +1308,28 @@ def calibrate_lidar_imu(
             f"Estimated time offset ({rot2['time_offset']*1000:.1f} ms) is close to search bound "
             f"(±{max_time_offset*1000:.0f} ms). Increase --max-time-offset."
         )
-    if float(np.max(rot2["rot_std_deg"])) > 0.5:
+    if np.all(np.isfinite(rot2["rot_std_deg"])) and float(np.max(rot2["rot_std_deg"])) > 0.5:
         warnings.append(
             f"Rotation uncertainty is elevated (max ±{np.max(rot2['rot_std_deg']):.2f} deg). "
             "Record stronger 3-axis rotations."
         )
+    trans_obs = trans["trans_observability"]
     if trans["trans_mode"] == "free":
+        if not trans_obs["observable"]:
+            warnings.append(
+                f"Degenerate translation observability in free mode (min_sv={trans_obs['min_sv']}, "
+                f"cond={trans_obs['cond']}). Pass --prior-t or --fix-t with tape/CAD measurement."
+            )
         low_snr_axes = []
         for ax_idx, ax_name in enumerate(("X", "Y", "Z")):
             std_cm = float(trans["trans_std_cm"][ax_idx])
             snr = float(trans["trans_snr"][ax_idx])
-            if np.isfinite(std_cm) and std_cm > 3.0:
+            if not math.isfinite(std_cm):
+                warnings.append(
+                    f"Translation {ax_name} axis is unobservable in free mode. "
+                    "Pass --prior-t or --fix-t with tape/CAD measurement."
+                )
+            elif std_cm > 3.0:
                 warnings.append(
                     f"Translation {ax_name} observability is weak (formal ±{std_cm:.1f} cm, "
                     f"5cm-lever SNR={snr:.2f}). "
@@ -1010,6 +1346,26 @@ def calibrate_lidar_imu(
             warnings.append(
                 f"Estimated translation magnitude is large ({np.linalg.norm(trans['t_LinI'])*100:.1f} cm). "
                 "Verify physical mounting or use --prior-t."
+            )
+
+    if seg_consistency.get("available"):
+        n_seg_obs = seg_consistency["num_observable"]
+        r_diff = seg_consistency["max_rot_diff_deg"]
+        to_diff = seg_consistency["max_time_offset_diff_ms"]
+        t_diff = seg_consistency["max_trans_diff_cm"]
+        if r_diff > SEG_ROT_DIFF_WARN_DEG:
+            warnings.append(
+                f"Cross-segment rotation spread is {r_diff:.2f} deg across {n_seg_obs} temporal chunks "
+                "(likely mount flex, gyro scale error, or varying excitation)."
+            )
+        if to_diff > SEG_TO_DIFF_WARN_MS:
+            warnings.append(
+                f"Cross-segment time-offset spread is {to_diff:.2f} ms across {n_seg_obs} temporal chunks."
+            )
+        if trans["trans_mode"] == "free" and t_diff is not None and t_diff > SEG_TRANS_DIFF_WARN_CM:
+            warnings.append(
+                f"Cross-segment free translation spread is {t_diff:.1f} cm across {n_seg_obs} temporal chunks. "
+                "Verify with tape measurement or pass --prior-t / --fix-t."
             )
 
     used_scans = int(valid_mask.sum())
@@ -1040,7 +1396,11 @@ def calibrate_lidar_imu(
         "imu_frame_id": imu.frame_id,
         "lidar_msg_type": lidar.msg_type,
         "lidar_time_field": lidar.time_field_name,
+        "has_per_point_time": has_per_point_time,
         "max_time_offset_s": float(max_time_offset),
+        "rot_observability": rot_obs,
+        "trans_observability": trans_obs,
+        "segment_consistency": seg_consistency,
         **traces,
     }
 

@@ -19,8 +19,9 @@ from .exporter import (
     save_fastlivo_yaml,
 )
 from .live_capture import capture_live_ros2
+from .quality import assess_quality
 from .report import generate_html_report, save_html_report
-from .solver import calibrate_lidar_imu
+from .solver import calibrate_lidar_imu, evaluate_segment_consistency
 
 __all__ = [
     "AnomalySegment",
@@ -29,9 +30,11 @@ __all__ = [
     "LidarScan",
     "LidarStream",
     "QualityReport",
+    "assess_quality",
     "calibrate_lidar_imu",
     "capture_live_ros2",
     "detect_bag_format",
+    "evaluate_segment_consistency",
     "format_extrinsic_yaml",
     "format_fastlio2_snippet",
     "format_fastlivo2_snippet",

@@ -274,8 +274,9 @@ def parse_pointcloud2(
         raw_t = np.where(np.isfinite(raw_t), raw_t, 0.0)
         rel_t = _normalize_point_times(raw_t, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
     else:
-        # Fallback: linear ramp across scan assuming 10 Hz if no per-point time field
-        rel_t = np.linspace(-0.1, 0.0, len(xyz), dtype=np.float64) if len(xyz) > 0 else np.zeros((0,))
+        # No per-point timestamp field: do NOT fabricate a synthetic [-0.1, 0.0] ramp,
+        # which would silently shift time_offset by ~1 scan period on scan-start sensors.
+        rel_t = np.zeros(len(xyz), dtype=np.float64)
 
     return xyz, rel_t, time_name
 
